@@ -716,9 +716,8 @@
     if (expireMode.value !== "none") {
       addDetail("Expires", expireMode.value === "days" ? expireDays.value + " days" : expireDate.value);
     }
-    if (parseInt(maxDownloads.value, 10) > 0) {
-      addDetail("Download limit", maxDownloads.value);
-    }
+    const downloadLimit = parseInt(maxDownloads.value, 10);
+    addDetail("Download limit", downloadLimit > 0 ? String(downloadLimit) : "Unlimited");
     addDetail("Password", passwordField.value ? "Yes" : "No");
     addDetail("Claim code", result.claimRequired ? "Required on first download" : "Not required");
 
