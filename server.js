@@ -26,8 +26,25 @@ const TOKEN_PEPPER = process.env.FUSE_TOKEN_PEPPER || "";
 const CLAIM_MAX_ATTEMPTS = parseInt(process.env.FUSE_CLAIM_MAX_ATTEMPTS, 10) || 5;
 const CLAIM_WINDOW_MS = (parseInt(process.env.FUSE_CLAIM_WINDOW_MINUTES, 10) || 15) * 60 * 1000;
 const CLAIM_BLOCK_MS = (parseInt(process.env.FUSE_CLAIM_BLOCK_MINUTES, 10) || 30) * 60 * 1000;
+// A password check is a 64 MiB argon2id verification, so it gets the same
+// treatment as claim codes: a per-address window, with the server-wide argon2
+// pool as the address-independent ceiling. There is deliberately no per-fuse
+// hard block: anyone holding a share link could otherwise lock out its
+// legitimate recipient with a handful of wrong guesses.
+const PASSWORD_MAX_ATTEMPTS = parseNonNegativeInteger(process.env.FUSE_PASSWORD_MAX_ATTEMPTS, 5) || 5;
+// Anonymous abuse ceilings. Uploads and account creation need no credentials.
+const UPLOAD_MAX_REQUESTS = parseNonNegativeInteger(process.env.FUSE_UPLOAD_MAX_REQUESTS, 30) || 30;
+const UPLOAD_WINDOW_MS = (parseNonNegativeInteger(process.env.FUSE_UPLOAD_WINDOW_MINUTES, 15) || 15) * 60 * 1000;
+const ACCOUNT_CREATE_MAX_ATTEMPTS = parseNonNegativeInteger(process.env.FUSE_ACCOUNT_CREATE_MAX_ATTEMPTS, 5) || 5;
+const ACCOUNT_CREATE_WINDOW_MS = (parseNonNegativeInteger(process.env.FUSE_ACCOUNT_CREATE_WINDOW_MINUTES, 60) || 60) * 60 * 1000;
+const MAX_TOTAL_STORAGE_BYTES = parseNonNegativeInteger(process.env.FUSE_MAX_TOTAL_STORAGE_BYTES, 10 * 1024 * 1024 * 1024);
+const MAX_ACTIVE_CHUNK_SESSIONS = parseNonNegativeInteger(process.env.FUSE_MAX_ACTIVE_CHUNK_SESSIONS, 128) || 128;
+const MAX_CHUNK_SESSIONS_PER_IP = parseNonNegativeInteger(process.env.FUSE_MAX_CHUNK_SESSIONS_PER_IP, 8) || 8;
 const SSL_CERT = process.env.FUSE_SSL_CERT;
 const SSL_KEY = process.env.FUSE_SSL_KEY;
+// HSTS is only meaningful over HTTPS. Node sends it when it terminates TLS;
+// behind a TLS-terminating reverse proxy set FUSE_HSTS=true so the app does too.
+const HSTS_ENABLED = parseBoolean(process.env.FUSE_HSTS, Boolean(SSL_CERT && SSL_KEY));
 // The v2 chunked format adds a 17-byte header + a 16-byte GCM tag per chunk.
 // Allow a generous fixed overhead (far above the worst case even at MAX_FILE_SIZE)
 // so large multi-chunk uploads are never rejected just for their framing bytes.
@@ -91,7 +108,36 @@ if (BASE_PATH) {
   });
 }
 
-app.use(express.json());
+// The API only ever receives plain JSON (uploads use multipart), so compressed
+// request bodies are refused outright. Inflating them is the only reason the
+// global parser touches a decompressor, and the pinned body-parser leaves that
+// stream piped after parsing (CVE-2026-111181: an unauthenticated process crash).
+app.use(express.json({ inflate: false }));
+
+// Conservative headers for pages that render user-supplied filenames. The client
+// uses no inline scripts, so the policy needs no nonces or hashes.
+const CONTENT_SECURITY_POLICY = [
+  "default-src 'self'",
+  "script-src 'self'",
+  "style-src 'self' 'unsafe-inline'",
+  "img-src 'self' data:",
+  "connect-src 'self'",
+  "object-src 'none'",
+  "base-uri 'self'",
+  "frame-ancestors 'none'",
+  "form-action 'self'",
+].join("; ");
+
+app.use(function (req, res, next) {
+  res.setHeader("Content-Security-Policy", CONTENT_SECURITY_POLICY);
+  res.setHeader("X-Content-Type-Options", "nosniff");
+  res.setHeader("X-Frame-Options", "DENY");
+  res.setHeader("Referrer-Policy", "no-referrer");
+  if (HSTS_ENABLED) {
+    res.setHeader("Strict-Transport-Security", "max-age=31536000; includeSubDomains");
+  }
+  next();
+});
 // Always revalidate static assets so a redeploy's updated client code is picked
 // up on the next load instead of a stale cached copy — a stale app.js/crypto.js
 // silently breaks decryption when the on-the-wire format has changed.
@@ -102,17 +148,25 @@ app.use(express.static(path.join(__dirname, "public"), {
   },
 }));
 
+// Legitimate multipart metadata is a handful of short text fields. Cap fields,
+// parts and field size explicitly: multer otherwise buffers unlimited text
+// fields in memory before the route runs (36 MB of fields cost ~92 MB RSS).
+const MULTIPART_METADATA_LIMITS = {
+  fieldNameSize: 100,
+  fieldSize: 8192,
+  fields: 20,
+  parts: 25,
+};
+
 const upload = multer({
   dest: UPLOAD_DIR,
-  limits: { fileSize: MAX_FILE_SIZE + ENCRYPTED_FILE_OVERHEAD_BYTES },
+  limits: { ...MULTIPART_METADATA_LIMITS, fileSize: MAX_FILE_SIZE + ENCRYPTED_FILE_OVERHEAD_BYTES },
 });
 
 const chunkUpload = multer({
   dest: UPLOAD_DIR,
-  limits: { fileSize: UPLOAD_CHUNK_PARSER_LIMIT_BYTES },
+  limits: { ...MULTIPART_METADATA_LIMITS, fileSize: UPLOAD_CHUNK_PARSER_LIMIT_BYTES },
 });
-
-const claimAttemptState = new Map();
 
 const argon2ClaimOptions = {
   type: argon2.argon2id,
@@ -131,6 +185,31 @@ if (!ACCOUNT_PEPPER) {
 
 if (!SESSION_SECRET_FROM_ENV) {
   console.warn("FUSE_SESSION_SECRET is not set. Using a random secret; account sessions will not survive a restart.");
+}
+
+// The peppers key every stored HMAC. Unlike the session secret there is no safe
+// random fallback (stored hashes would stop matching on restart), so refuse to
+// start with an empty or placeholder value. Local development can opt out.
+const ALLOW_INSECURE_DEFAULTS = String(process.env.FUSE_ALLOW_INSECURE_DEFAULTS || "").toLowerCase() === "true";
+const PLACEHOLDER_SECRETS = new Set(["change-me-to-a-long-random-secret", "changeme"]);
+
+function validateConfiguration() {
+  if (ALLOW_INSECURE_DEFAULTS) {
+    console.warn("FUSE_ALLOW_INSECURE_DEFAULTS is enabled: empty or placeholder peppers are accepted. Do not use this in production.");
+    return;
+  }
+  const problems = [];
+  for (const [name, value] of [["FUSE_TOKEN_PEPPER", TOKEN_PEPPER], ["FUSE_ACCOUNT_PEPPER", ACCOUNT_PEPPER]]) {
+    const trimmed = String(value || "").trim();
+    if (trimmed.length < 16 || PLACEHOLDER_SECRETS.has(trimmed.toLowerCase())) {
+      problems.push(`${name} must be a random value of at least 16 characters`);
+    }
+  }
+  if (problems.length === 0) return;
+  console.error(`Refusing to start: ${problems.join("; ")}.`);
+  console.error("Generate one with: node -e \"console.log(require('crypto').randomBytes(32).toString('hex'))\"");
+  console.error("For local development only, set FUSE_ALLOW_INSECURE_DEFAULTS=true.");
+  process.exit(1);
 }
 
 function parseNonNegativeInteger(value, fallback) {
@@ -197,89 +276,257 @@ function generateClaimCode() {
   return crypto.randomBytes(8).toString("hex").toUpperCase();
 }
 
+function getSocketKey(req) {
+  return req.socket?.remoteAddress || "unknown";
+}
+
+// Proxy-aware key for credential attempts (claim codes, passwords, logins).
+function getRequesterKey(req) {
+  return req.ip || getSocketKey(req);
+}
+
+// Anonymous abuse limits (uploads, account creation, chunk sessions) must not
+// be resettable with a header. A string setting such as "loopback" or a proxy
+// address names who may be trusted, so req.ip is used only when the direct peer
+// matches. A hop count or `true` trusts X-Forwarded-For from any peer, so those
+// settings fall back to the socket address instead.
+const EXPLICIT_TRUSTED_PROXIES =
+  typeof TRUST_PROXY === "string" && TRUST_PROXY !== "true" && TRUST_PROXY !== "false";
+
+function getAnonymousRequesterKey(req) {
+  const peer = getSocketKey(req);
+  if (!EXPLICIT_TRUSTED_PROXIES) return peer;
+  const trustFn = req.app.get("trust proxy fn");
+  return typeof trustFn === "function" && trustFn(peer, 0) ? (req.ip || peer) : peer;
+}
+
+// Hard ceiling on tracked keys. A spoofed X-Forwarded-For can create a new key
+// per request; without a cap the maps grow until the process runs out of
+// memory. The oldest entry is evicted first, and prune() clears expired ones.
+const MAX_TRACKED_KEYS = 10000;
+
+function evictOldestIfFull(map, incomingKey) {
+  if (map.has(incomingKey) || map.size < MAX_TRACKED_KEYS) return;
+  const oldest = map.keys().next().value;
+  if (oldest !== undefined) map.delete(oldest);
+}
+
+// Sliding-window failure tracker shared by the claim, password and login
+// limiters. Entries expire on their own and are also swept by runCleanup, so an
+// attacker cannot grow these maps without bound (e.g. one bad claim per fuse).
+function createAttemptTracker(maxAttempts, windowMs, blockMs) {
+  const state = new Map();
+
+  function read(key) {
+    const entry = state.get(key);
+    if (!entry) return null;
+    const now = Date.now();
+    const expired = entry.blockedUntil ? now >= entry.blockedUntil : now > entry.windowEndsAt;
+    if (expired) {
+      state.delete(key);
+      return null;
+    }
+    return entry;
+  }
+
+  return {
+    isBlocked(key) {
+      const entry = read(key);
+      return Boolean(entry && entry.blockedUntil);
+    },
+    registerFailure(key) {
+      const now = Date.now();
+      let entry = read(key);
+      if (!entry) {
+        entry = { count: 0, windowEndsAt: now + windowMs, blockedUntil: 0 };
+      }
+      entry.count += 1;
+      if (entry.count >= maxAttempts) {
+        entry.blockedUntil = now + blockMs;
+      }
+      evictOldestIfFull(state, key);
+      state.set(key, entry);
+    },
+    reset(key) {
+      state.delete(key);
+    },
+    prune() {
+      const now = Date.now();
+      for (const [key, entry] of state) {
+        const expired = entry.blockedUntil ? now >= entry.blockedUntil : now > entry.windowEndsAt;
+        if (expired) state.delete(key);
+      }
+    },
+  };
+}
+
+const claimAttempts = createAttemptTracker(CLAIM_MAX_ATTEMPTS, CLAIM_WINDOW_MS, CLAIM_BLOCK_MS);
+const passwordAttempts = createAttemptTracker(PASSWORD_MAX_ATTEMPTS, CLAIM_WINDOW_MS, CLAIM_BLOCK_MS);
+
 function getClaimAttemptKey(fuseId, req) {
-  const ip = req.ip || req.socket?.remoteAddress || "unknown";
-  return `${fuseId}:${ip}`;
+  return `${fuseId}:${getRequesterKey(req)}`;
 }
 
 function isClaimBlocked(fuseId, req) {
-  const key = getClaimAttemptKey(fuseId, req);
-  const state = claimAttemptState.get(key);
-  if (!state) return false;
-
-  const now = Date.now();
-  if (state.blockedUntil && now < state.blockedUntil) {
-    return true;
-  }
-  if (state.blockedUntil && now >= state.blockedUntil) {
-    claimAttemptState.delete(key);
-    return false;
-  }
-  return false;
+  return claimAttempts.isBlocked(getClaimAttemptKey(fuseId, req));
 }
 
 function registerClaimFailure(fuseId, req) {
-  const key = getClaimAttemptKey(fuseId, req);
-  const now = Date.now();
-  let state = claimAttemptState.get(key);
-
-  if (!state || now > state.windowEndsAt) {
-    state = {
-      count: 0,
-      windowEndsAt: now + CLAIM_WINDOW_MS,
-      blockedUntil: 0,
-    };
-  }
-
-  state.count += 1;
-  if (state.count >= CLAIM_MAX_ATTEMPTS) {
-    state.blockedUntil = now + CLAIM_BLOCK_MS;
-  }
-
-  claimAttemptState.set(key, state);
+  claimAttempts.registerFailure(getClaimAttemptKey(fuseId, req));
 }
 
 function resetClaimFailures(fuseId, req) {
-  const key = getClaimAttemptKey(fuseId, req);
-  claimAttemptState.delete(key);
+  claimAttempts.reset(getClaimAttemptKey(fuseId, req));
 }
 
-// Per-IP account-login limiter. This is cheap triage only; it shares the
-// reverse-proxy caveat of the claim limiter (fixed in a later phase) and is not
-// the real brute-force wall (keyspace + argon2 + a global cap are).
-const loginAttemptState = new Map();
+function isPasswordBlocked(fuseId, req) {
+  return passwordAttempts.isBlocked(getClaimAttemptKey(fuseId, req));
+}
+
+function registerPasswordFailure(fuseId, req) {
+  passwordAttempts.registerFailure(getClaimAttemptKey(fuseId, req));
+}
+
+function resetPasswordFailures(fuseId, req) {
+  passwordAttempts.reset(getClaimAttemptKey(fuseId, req));
+}
+
+// Sliding-window request limiter for the unauthenticated endpoints.
+function createRateLimiter(maxRequests, windowMs, keyFn = getAnonymousRequesterKey) {
+  const hits = new Map();
+
+  function middleware(req, res, next) {
+    const now = Date.now();
+    const key = keyFn(req);
+    let entries = hits.get(key);
+    if (!entries) {
+      evictOldestIfFull(hits, key);
+      entries = [];
+      hits.set(key, entries);
+    }
+    while (entries.length && now - entries[0] >= windowMs) {
+      entries.shift();
+    }
+    if (entries.length >= maxRequests) {
+      res.setHeader("Retry-After", String(Math.max(1, Math.ceil((windowMs - (now - entries[0])) / 1000))));
+      return res.status(429).json({ error: "Too many requests. Please try again later." });
+    }
+    entries.push(now);
+    next();
+  }
+
+  middleware.prune = function () {
+    const now = Date.now();
+    for (const [key, entries] of hits) {
+      while (entries.length && now - entries[0] >= windowMs) {
+        entries.shift();
+      }
+      if (!entries.length) hits.delete(key);
+    }
+  };
+
+  return middleware;
+}
+
+const limitUploadStart = createRateLimiter(UPLOAD_MAX_REQUESTS, UPLOAD_WINDOW_MS, getAnonymousRequesterKey);
+const limitUploadSingle = createRateLimiter(UPLOAD_MAX_REQUESTS, UPLOAD_WINDOW_MS, getAnonymousRequesterKey);
+const limitAccountCreate = createRateLimiter(ACCOUNT_CREATE_MAX_ATTEMPTS, ACCOUNT_CREATE_WINDOW_MS, getAnonymousRequesterKey);
+
+// In-flight chunked uploads, so the storage budget also covers bytes that are
+// on disk but not yet in the database.
+const chunkSessions = new Map(); // uploadId -> { ip, bytes }
+
+// Bytes reserved by single-shot uploads that are on disk but not yet inserted.
+// Reserving synchronously closes the check-then-await window: two concurrent
+// uploads that both hash a password or claim code used to see the same total.
+let reservedUploadBytes = 0;
+
+function currentStorageUsage(excludeUploadId) {
+  let reserved = 0;
+  for (const [uploadId, session] of chunkSessions) {
+    if (uploadId !== excludeUploadId) reserved += session.bytes;
+  }
+  return db.getLiveSize.get().total + reserved + reservedUploadBytes;
+}
+
+function assertStorageBudget(incomingBytes, excludeUploadId) {
+  if (MAX_TOTAL_STORAGE_BYTES <= 0) return;
+  if (currentStorageUsage(excludeUploadId) + incomingBytes > MAX_TOTAL_STORAGE_BYTES) {
+    throw httpError(507, "The server's storage budget is full. Please try again later.");
+  }
+}
+
+// Check and reserve in one synchronous section. release() must run after the row
+// is inserted (so the bytes are counted once) or on failure.
+function reserveStorageBudget(incomingBytes, excludeUploadId) {
+  assertStorageBudget(incomingBytes, excludeUploadId);
+  reservedUploadBytes += incomingBytes;
+  let released = false;
+  return function release() {
+    if (released) return;
+    released = true;
+    reservedUploadBytes -= incomingBytes;
+  };
+}
+
+// Cheap pre-flight for single-shot uploads: refuse a body that cannot fit in
+// the remaining budget before multer writes it, since MAX_FILE_SIZE can exceed
+// the total budget. The post-parse check still confirms the real size.
+function enforceUploadBudget(req, res, next) {
+  if (MAX_TOTAL_STORAGE_BYTES <= 0) return next();
+  const declared = Number(req.headers["content-length"]);
+  if (Number.isFinite(declared) && declared > 0 && currentStorageUsage() + declared > MAX_TOTAL_STORAGE_BYTES) {
+    return res.status(507).json({ error: "The server's storage budget is full. Please try again later." });
+  }
+  next();
+}
+
+function registerChunkSession(uploadId, bytes, req) {
+  if (chunkSessions.size >= MAX_ACTIVE_CHUNK_SESSIONS) {
+    throw httpError(503, "Too many uploads are in progress. Please try again later.");
+  }
+  const ip = getAnonymousRequesterKey(req);
+  let forIp = 0;
+  for (const session of chunkSessions.values()) {
+    if (session.ip === ip) forIp += 1;
+  }
+  if (forIp >= MAX_CHUNK_SESSIONS_PER_IP) {
+    throw httpError(429, "Too many uploads are in progress from this address.");
+  }
+  chunkSessions.set(uploadId, { ip, bytes });
+}
+
+function releaseChunkSession(uploadId) {
+  chunkSessions.delete(uploadId);
+}
+
+function pruneLimiterState() {
+  claimAttempts.prune();
+  passwordAttempts.prune();
+  loginAttempts.prune();
+  limitUploadStart.prune();
+  limitUploadSingle.prune();
+  limitAccountCreate.prune();
+}
+
+// Per-IP account-login limiter. This is cheap triage only; the real
+// brute-force wall is the keyspace, argon2 and the global concurrency cap.
+const loginAttempts = createAttemptTracker(ACCOUNT_LOGIN_MAX_ATTEMPTS, ACCOUNT_LOGIN_WINDOW_MS, ACCOUNT_LOGIN_BLOCK_MS);
 
 function getLoginAttemptKey(req) {
-  return req.ip || req.socket?.remoteAddress || "unknown";
+  return getRequesterKey(req);
 }
 
 function isLoginBlocked(req) {
-  const state = loginAttemptState.get(getLoginAttemptKey(req));
-  if (!state) return false;
-  const now = Date.now();
-  if (state.blockedUntil && now < state.blockedUntil) return true;
-  if (state.blockedUntil && now >= state.blockedUntil) {
-    loginAttemptState.delete(getLoginAttemptKey(req));
-  }
-  return false;
+  return loginAttempts.isBlocked(getLoginAttemptKey(req));
 }
 
 function registerLoginFailure(req) {
-  const key = getLoginAttemptKey(req);
-  const now = Date.now();
-  let state = loginAttemptState.get(key);
-  if (!state || now > state.windowEndsAt) {
-    state = { count: 0, windowEndsAt: now + ACCOUNT_LOGIN_WINDOW_MS, blockedUntil: 0 };
-  }
-  state.count += 1;
-  if (state.count >= ACCOUNT_LOGIN_MAX_ATTEMPTS) {
-    state.blockedUntil = now + ACCOUNT_LOGIN_BLOCK_MS;
-  }
-  loginAttemptState.set(key, state);
+  loginAttempts.registerFailure(getLoginAttemptKey(req));
 }
 
 function resetLoginFailures(req) {
-  loginAttemptState.delete(getLoginAttemptKey(req));
+  loginAttempts.reset(getLoginAttemptKey(req));
 }
 
 async function verifyClaimCode(claimCode, storedHash) {
@@ -382,6 +629,11 @@ function requireAccount(req, res, next) {
   if (!session) {
     return res.status(401).json({ error: "Account session is invalid or expired.", needsLogin: true });
   }
+  // Tokens are stateless, so check the account still exists: deleting an account
+  // must invalidate its outstanding sessions immediately, not at token expiry.
+  if (!db.getAccountById.get(session.accountId)) {
+    return res.status(401).json({ error: "Account session is invalid or expired.", needsLogin: true });
+  }
   req.accountId = session.accountId;
   next();
 }
@@ -400,6 +652,47 @@ function parseUploadInteger(value) {
   if (!/^\d+$/.test(stringValue)) return null;
   const parsed = Number(stringValue);
   return Number.isSafeInteger(parsed) ? parsed : null;
+}
+
+// Expiries are stored as SQLite datetime strings ("YYYY-MM-DD HH:MM:SS", UTC).
+// Reject anything else so a typo cannot create a share link that never expires.
+function parseExpiresAt(value) {
+  if (value === undefined || value === null || value === "") return null;
+  const raw = String(value).trim();
+  const match = /^(\d{4})-(\d{2})-(\d{2}) (\d{2}):(\d{2}):(\d{2})$/.exec(raw);
+  if (!match) {
+    throw httpError(400, "Expiry date is invalid.");
+  }
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const hour = Number(match[4]);
+  const minute = Number(match[5]);
+  const second = Number(match[6]);
+  const timestamp = Date.UTC(year, month - 1, day, hour, minute, second);
+  const parsed = new Date(timestamp);
+  if (
+    parsed.getUTCFullYear() !== year ||
+    parsed.getUTCMonth() !== month - 1 ||
+    parsed.getUTCDate() !== day ||
+    parsed.getUTCHours() !== hour ||
+    parsed.getUTCMinutes() !== minute ||
+    parsed.getUTCSeconds() !== second
+  ) {
+    throw httpError(400, "Expiry date is invalid.");
+  }
+  if (timestamp <= Date.now()) {
+    throw httpError(400, "Expiry date must be in the future.");
+  }
+  if (timestamp > Date.now() + 3650 * 24 * 60 * 60 * 1000) {
+    throw httpError(400, "Expiry date is too far in the future.");
+  }
+  return raw;
+}
+
+// Strip control characters before interpolating user-supplied values into logs.
+function safeLogValue(value) {
+  return String(value).replace(/[\u0000-\u001f\u007f]/g, "?").slice(0, 200);
 }
 
 function normalizeOriginalName(value) {
@@ -566,10 +859,7 @@ async function createFuseRecord(options) {
     });
   }
 
-  let expiresAt = null;
-  if (body.expiresAt) {
-    expiresAt = body.expiresAt;
-  }
+  const expiresAt = parseExpiresAt(body.expiresAt);
 
   let maxDownloads = null;
   if (body.maxDownloads && parseInt(body.maxDownloads, 10) > 0) {
@@ -649,21 +939,28 @@ app.get("/api/config", (req, res) => {
   });
 });
 
-app.post("/api/upload/start", (req, res) => {
+app.post("/api/upload/start", limitUploadStart, (req, res) => {
   try {
     const totalSize = parseUploadInteger(req.body.totalSize);
     validateEncryptedUploadSize(totalSize);
+    assertStorageBudget(totalSize);
 
     const uploadId = nanoid(24);
     const uploadDir = getChunkUploadDir(uploadId);
-    fs.mkdirSync(uploadDir, { recursive: true });
-    fs.writeFileSync(
-      path.join(uploadDir, "state.json"),
-      JSON.stringify({
-        createdAt: new Date().toISOString(),
-        totalSize,
-      }),
-    );
+    try {
+      fs.mkdirSync(uploadDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(uploadDir, "state.json"),
+        JSON.stringify({
+          createdAt: new Date().toISOString(),
+          totalSize,
+        }),
+      );
+      registerChunkSession(uploadId, totalSize, req);
+    } catch (err) {
+      removeChunkUploadDir(uploadDir);
+      throw err;
+    }
 
     console.log(`Chunked upload started: ${uploadId} (${formatBytes(totalSize)})`);
     res.json({
@@ -730,6 +1027,22 @@ app.post("/api/upload/complete", async (req, res) => {
     const totalSize = parseUploadInteger(req.body.totalSize);
     validateEncryptedUploadSize(totalSize);
 
+    // The size was declared when the session started; completion must not be
+    // able to substitute a different one and mislabel the stored bytes.
+    let declaredSize = null;
+    try {
+      declaredSize = parseUploadInteger(
+        JSON.parse(fs.readFileSync(path.join(uploadDir, "state.json"), "utf8")).totalSize,
+      );
+    } catch (_) {
+      declaredSize = null;
+    }
+    if (declaredSize === null || declaredSize !== totalSize) {
+      return res.status(400).json({ error: "Upload size does not match the size declared at start." });
+    }
+
+    assertStorageBudget(totalSize, uploadId);
+
     if (!Number.isSafeInteger(totalChunks) || totalChunks < 1) {
       return res.status(400).json({ error: "Total chunk count is invalid." });
     }
@@ -766,6 +1079,7 @@ app.post("/api/upload/complete", async (req, res) => {
     associateFuseWithAccount(req, result.id);
 
     removeChunkUploadDir(uploadDir);
+    releaseChunkSession(uploadId);
     res.json(result);
     console.log(`Chunked upload stored: ${result.id} (${formatBytes(assembledSize)})`);
   } catch (err) {
@@ -775,17 +1089,20 @@ app.post("/api/upload/complete", async (req, res) => {
   }
 });
 
-app.post("/api/upload", logUploadStart, receiveUpload, async (req, res) => {
+app.post("/api/upload", limitUploadSingle, enforceUploadBudget, logUploadStart, receiveUpload, async (req, res) => {
   let finalPath = null;
+  let releaseStorage = null;
 
   try {
     if (!req.file) {
       return res.status(400).json({ error: "No file provided." });
     }
 
+    releaseStorage = reserveStorageBudget(req.file.size);
+
     const id = nanoid(16);
     const { originalname, path: tmpPath, size } = req.file;
-    console.log(`Upload received: ${originalname} (${formatBytes(size)})`);
+    console.log(`Upload received: ${safeLogValue(originalname)} (${formatBytes(size)})`);
 
     finalPath = path.join(UPLOAD_DIR, id);
     fs.renameSync(tmpPath, finalPath);
@@ -806,6 +1123,8 @@ app.post("/api/upload", logUploadStart, receiveUpload, async (req, res) => {
     cleanupReceivedFiles(req);
     removeFileAtPath(finalPath);
     res.status(err.status || 500).json({ error: err.publicMessage || "Upload failed." });
+  } finally {
+    if (releaseStorage) releaseStorage();
   }
 });
 
@@ -852,7 +1171,7 @@ app.post("/api/fuse/:id/revoke", (req, res) => {
   return res.json({ ok: true, message: "Fuse blown." });
 });
 
-app.post("/api/fuse/:id/download", express.json(), async (req, res) => {
+app.post("/api/fuse/:id/download", async (req, res) => {
   const fuse = db.getById.get(req.params.id);
   const availability = isFuseUnavailable(fuse);
   if (availability.unavailable) {
@@ -875,8 +1194,17 @@ app.post("/api/fuse/:id/download", express.json(), async (req, res) => {
       });
     }
 
-    const validClaimCode = await verifyClaimCode(claimCode, fuse.claim_code_hash);
-    if (!validClaimCode) {
+    let verifiedClaim;
+    try {
+      verifiedClaim = await withArgon2Slot(() => verifyClaimCode(claimCode, fuse.claim_code_hash));
+    } catch (err) {
+      console.error("Claim code verification error:", err);
+      return res.status(500).json({ error: "The claim code could not be verified." });
+    }
+    if (!verifiedClaim) {
+      return res.status(503).json({ error: "The server is busy. Please try again in a moment." });
+    }
+    if (!verifiedClaim.value) {
       registerClaimFailure(fuse.id, req);
       return res.status(403).json({
         error: "Claim code is incorrect.",
@@ -890,16 +1218,54 @@ app.post("/api/fuse/:id/download", express.json(), async (req, res) => {
 
   if (fuse.password_hash) {
     const { password } = req.body || {};
-    if (!password) {
+    if (password === undefined || password === null || password === "") {
       return res.status(401).json({ error: "Password required.", needsPassword: true });
     }
-    const valid = await argon2.verify(fuse.password_hash, password);
-    if (!valid) {
+    // argon2.verify throws on a non-string (object/number/boolean), and an
+    // unhandled rejection in this async handler kills the process.
+    if (typeof password !== "string") {
+      return res.status(400).json({ error: "Password must be text.", needsPassword: true });
+    }
+    if (isPasswordBlocked(fuse.id, req)) {
+      return res.status(429).json({
+        error: "Too many incorrect password attempts. Please try again later.",
+        needsPassword: true,
+      });
+    }
+    let verifiedPassword;
+    try {
+      verifiedPassword = await withArgon2Slot(() => argon2.verify(fuse.password_hash, password));
+    } catch (err) {
+      console.error("Password verification error:", err);
+      return res.status(500).json({ error: "The password could not be verified." });
+    }
+    if (!verifiedPassword) {
+      return res.status(503).json({ error: "The server is busy. Please try again in a moment." });
+    }
+    if (!verifiedPassword.value) {
+      registerPasswordFailure(fuse.id, req);
       return res.status(403).json({ error: "The password is incorrect. Please try again." });
     }
+    resetPasswordFailures(fuse.id, req);
   }
 
-  db.incrementDownloads.run(fuse.id);
+  // Reserve the download slot atomically. Password/claim verification above
+  // awaits, so a read-then-increment would let concurrent requests exceed
+  // maxDownloads (17 of 20 did). A single UPDATE with the guard closes the race.
+  // The in-flight count is taken first so a concurrent cleanup defers the unlink
+  // until this response has finished with the file.
+  beginDownload(fuse.id);
+  res.on("close", function () {
+    endDownload(fuse.id);
+  });
+
+  if (db.reserveDownloadSlot.run(fuse.id).changes !== 1) {
+    const latest = db.getById.get(fuse.id);
+    if (latest && !latest.blown) {
+      cleanupFuse(latest);
+    }
+    return res.status(410).json({ error: "This share link is no longer available." });
+  }
 
   const updatedFuse = db.getById.get(fuse.id);
   const shouldBlowAfterSend = !!(updatedFuse.max_downloads && updatedFuse.download_count >= updatedFuse.max_downloads);
@@ -975,6 +1341,20 @@ function createConcurrencyLimiter(maxActive, maxQueue) {
 // many users, and redundant given this cap plus the ~2^66 account-number keyspace.
 const argon2Slots = createConcurrencyLimiter(ACCOUNT_LOGIN_MAX_CONCURRENT, ACCOUNT_LOGIN_MAX_QUEUE);
 
+// Runs one expensive verification inside the shared argon2 pool, so the download
+// route cannot exceed the same server-wide ceiling as account logins. Returns
+// null when the pool and its queue are full; the caller answers 503.
+async function withArgon2Slot(fn) {
+  const slot = argon2Slots.acquire();
+  if (!slot) return null;
+  try {
+    await slot;
+    return { value: await fn() };
+  } finally {
+    argon2Slots.release();
+  }
+}
+
 function limitArgon2Concurrency(req, res, next) {
   const slot = argon2Slots.acquire();
   if (!slot) {
@@ -991,7 +1371,7 @@ function limitArgon2Concurrency(req, res, next) {
   slot.then(next);
 }
 
-app.post("/api/account/create", limitArgon2Concurrency, async (req, res) => {
+app.post("/api/account/create", limitAccountCreate, limitArgon2Concurrency, async (req, res) => {
   const authenticator = normalizeAuthenticator(req.body && req.body.authenticator);
   if (!authenticator) {
     return res.status(400).json({ error: "A valid account authenticator is required." });
@@ -1008,8 +1388,12 @@ app.post("/api/account/create", limitArgon2Concurrency, async (req, res) => {
     // this authenticator from it; the server never sees the number itself.
     res.json({ sessionToken: token, expiresAt });
   } catch (err) {
-    // A UNIQUE violation means the same number was generated twice (astronomically
-    // unlikely); the client can retry with a fresh number.
+    // A UNIQUE violation means this authenticator already has an account (the
+    // same number was generated twice, or the client retried a request that had
+    // already succeeded). That is a client-visible conflict, not a server error.
+    if (err && (err.code === "SQLITE_CONSTRAINT_UNIQUE" || err.code === "SQLITE_CONSTRAINT_PRIMARYKEY")) {
+      return res.status(409).json({ error: "This account already exists.", duplicate: true });
+    }
     console.error("Account create error:", err);
     res.status(500).json({ error: "Could not create account. Please try again." });
   }
@@ -1149,20 +1533,46 @@ app.get("/account", (req, res) => sendHtml(res, "account.html"));
 
 // --- Cleanup ---
 
+// Number of responses currently streaming a fuse's file. Expiry/limit cleanup
+// marks the fuse blown immediately (no new downloads start), but the unlink is
+// deferred while a response still holds the file: the winner of the last
+// download slot may not have opened it yet, and unlinking underneath it turned
+// an exhausted fuse into a 500 instead of a served download.
+const activeDownloads = new Map();
+
+function beginDownload(fuseId) {
+  activeDownloads.set(fuseId, (activeDownloads.get(fuseId) || 0) + 1);
+}
+
+function endDownload(fuseId) {
+  const remaining = (activeDownloads.get(fuseId) || 1) - 1;
+  if (remaining > 0) {
+    activeDownloads.set(fuseId, remaining);
+    return;
+  }
+  activeDownloads.delete(fuseId);
+  const latest = db.getById.get(fuseId);
+  if (latest && latest.blown) {
+    removeFileAtPath(latest.file_path);
+  }
+}
+
 function cleanupFuse(fuse) {
   db.blowFuse.run(fuse.id);
-  if (fs.existsSync(fuse.file_path)) {
-    fs.unlinkSync(fuse.file_path);
+  if ((activeDownloads.get(fuse.id) || 0) > 0) {
+    return;
   }
+  removeFileAtPath(fuse.file_path);
 }
 
 function runCleanup() {
   const expired = db.getExpired.all();
   for (const fuse of expired) {
-    console.log(`Blowing fuse: ${fuse.id} (${fuse.original_name})`);
+    console.log(`Blowing fuse: ${fuse.id} (${safeLogValue(fuse.original_name)})`);
     cleanupFuse(fuse);
   }
   cleanupExpiredChunkUploads();
+  pruneLimiterState();
 }
 
 function cleanupExpiredChunkUploads() {
@@ -1178,6 +1588,7 @@ function cleanupExpiredChunkUploads() {
     if (ageMs > CHUNK_UPLOAD_TTL_MS) {
       console.log(`Removing incomplete chunked upload: ${entry.name}`);
       removeChunkUploadDir(uploadDir);
+      releaseChunkSession(entry.name);
     }
   }
 }
@@ -1200,7 +1611,12 @@ server.requestTimeout = UPLOAD_TIMEOUT_MS;
 // Only bind the port and start the cleanup timer when run directly. Importing
 // this file (e.g. from a test) exposes the helpers below without side effects.
 if (require.main === module) {
+  validateConfiguration();
   setInterval(runCleanup, CLEANUP_INTERVAL);
+  // Limiter windows are 15 minutes; sweep their maps far more often than the
+  // full cleanup pass so idle keys are dropped promptly.
+  const limiterPruneTimer = setInterval(pruneLimiterState, 60 * 1000);
+  limiterPruneTimer.unref();
   server.listen(PORT, () => {
     const protocol = SSL_CERT && SSL_KEY ? "https" : "http";
     console.log(`${INSTANCE_NAME} is running at ${protocol}://localhost:${PORT}`);

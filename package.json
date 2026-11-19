@@ -15,6 +15,11 @@
     "multer": "^1.4.5-lts.1",
     "nanoid": "^5.0.9"
   },
+  "overrides": {
+    "body-parser": "1.20.9",
+    "proxy-addr": "2.0.8",
+    "qs": "6.17.1"
+  },
   "allowScripts": {
     "argon2@0.41.1": true,
     "better-sqlite3@11.10.0": true

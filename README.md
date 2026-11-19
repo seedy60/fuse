@@ -161,7 +161,7 @@ If you are using Windows PowerShell, use:
 Copy-Item .env.example .env
 ```
 
-4. Edit `.env` for your deployment.
+4. Edit `.env` for your deployment. `FUSE_TOKEN_PEPPER` and `FUSE_ACCOUNT_PEPPER` are required; generate each one with `node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"`. The server refuses to start while either is empty or still the placeholder (set `FUSE_ALLOW_INSECURE_DEFAULTS=true` only for local development).
 5. Start the server.
 
 ```bash
@@ -185,18 +185,19 @@ The following table lists each Fuse environment variable, its default value, and
 | `FUSE_BASE_PATH` | empty | Mount Fuse under a sub-path (e.g. `/fuse` to serve at `example.com/fuse`). Empty serves at the domain root. When set, include the sub-path in `FUSE_BASE_URL` too so share links are correct |
 | `FUSE_SSL_CERT` | empty | Path to TLS certificate file to enable HTTPS |
 | `FUSE_SSL_KEY` | empty | Path to TLS private key file to enable HTTPS |
-| `FUSE_TRUST_PROXY` | empty | Express trust proxy setting for deployments behind a reverse proxy, so rate limiters see the real client IP. Use a hop count (e.g. `1`) or the proxy address, never `true`. Empty trusts only the direct socket |
+| `FUSE_HSTS` | on when a TLS cert/key are set | Send `Strict-Transport-Security`. Set it to `true` behind a TLS-terminating reverse proxy, and leave it off for plain-HTTP development |
+| `FUSE_TRUST_PROXY` | empty | Express trust proxy setting for deployments behind a reverse proxy, so credential limiters see the real client IP. Prefer a trusted address such as `loopback` or your proxy's IP/subnet, never `true`. Empty trusts only the direct socket. Anonymous abuse limits (uploads, account creation, chunk sessions) honour `X-Forwarded-For` only when the direct peer matches this setting; with a hop count they key on the socket address, so a spoofed header cannot reset them |
 | `FUSE_UPLOAD_DIR` | `./uploads` | Directory where encrypted upload blobs are stored |
 | `FUSE_UPLOAD_TIMEOUT_MINUTES` | `60` | Minutes allowed for a request body to finish uploading; set to `0` to disable this timeout |
 | `FUSE_UPLOAD_CHUNK_SIZE_BYTES` | `33554432` | Maximum encrypted bytes sent per chunked upload request |
 | `FUSE_CHUNK_UPLOAD_TTL_HOURS` | `24` | Hours before incomplete chunked uploads are cleaned up |
 | `FUSE_CLEANUP_INTERVAL` | `10` | Minutes between cleanup checks for expired/consumed fuses |
 | `FUSE_REQUIRE_CLAIM_CODE` | `true` | Enables claim code by default for new uploads |
-| `FUSE_TOKEN_PEPPER` | `change-me-to-a-long-random-secret` | Secret key used for HMAC hashing of owner revoke tokens |
-| `FUSE_CLAIM_MAX_ATTEMPTS` | `5` | Number of bad claim code attempts allowed per IP and fuse in the time window |
+| `FUSE_TOKEN_PEPPER` | none (required) | Secret key used for HMAC hashing of owner revoke tokens. The server refuses to start while it is empty, shorter than 16 characters, or still the documented placeholder |
+| `FUSE_CLAIM_MAX_ATTEMPTS` | `5` | Number of bad claim code attempts allowed per address in the time window |
 | `FUSE_CLAIM_WINDOW_MINUTES` | `15` | Sliding window for claim attempt counting |
 | `FUSE_CLAIM_BLOCK_MINUTES` | `30` | Temporary block time after too many failed claim attempts |
-| `FUSE_ACCOUNT_PEPPER` | `change-me-to-a-long-random-secret` | Secret key used for HMAC lookup hashing of the account login authenticator; set a long random value |
+| `FUSE_ACCOUNT_PEPPER` | none (required) | Secret key used for HMAC lookup hashing of the account login authenticator. Same start-up requirements as `FUSE_TOKEN_PEPPER` |
 | `FUSE_SESSION_SECRET` | `change-me-to-a-long-random-secret` | Secret used to sign account session tokens; if empty, a random secret is generated at startup and sessions reset on restart |
 | `FUSE_ACCOUNT_NUMBER_DIGITS` | `20` | Number of digits in a generated account number (minimum 16) |
 | `FUSE_ACCOUNT_SESSION_TTL_MINUTES` | `30` | How long an account login session stays valid, in minutes |
@@ -206,6 +207,15 @@ The following table lists each Fuse environment variable, its default value, and
 | `FUSE_ACCOUNT_LOGIN_BLOCK_MINUTES` | `30` | Temporary block time after too many failed account logins |
 | `FUSE_ACCOUNT_LOGIN_MAX_CONCURRENT` | `4` | Maximum concurrent account-number verifications server-wide; the IP-independent brute-force ceiling |
 | `FUSE_ACCOUNT_LOGIN_MAX_QUEUE` | `20` | Verifications allowed to queue behind the concurrency cap before excess requests receive HTTP 503 |
+| `FUSE_PASSWORD_MAX_ATTEMPTS` | `5` | Failed password attempts on a share link allowed per address per window before a temporary block. Verification work is additionally capped server-wide by the Argon2 concurrency pool, so rotating addresses cannot raise the total guess rate |
+| `FUSE_MAX_TOTAL_STORAGE_BYTES` | `10737418240` | Total bytes of stored uploads plus in-progress chunked uploads; `0` disables the ceiling |
+| `FUSE_UPLOAD_MAX_REQUESTS` | `30` | Single-shot uploads and chunked-upload session starts allowed per IP per window (individual chunks are not counted) |
+| `FUSE_UPLOAD_WINDOW_MINUTES` | `15` | Window for the upload request limit |
+| `FUSE_MAX_ACTIVE_CHUNK_SESSIONS` | `128` | Maximum in-progress chunked uploads server-wide |
+| `FUSE_MAX_CHUNK_SESSIONS_PER_IP` | `8` | Maximum in-progress chunked uploads per source address |
+| `FUSE_ACCOUNT_CREATE_MAX_ATTEMPTS` | `5` | Account creations allowed per IP per window |
+| `FUSE_ACCOUNT_CREATE_WINDOW_MINUTES` | `60` | Window for the account-creation limit |
+| `FUSE_ALLOW_INSECURE_DEFAULTS` | `false` | Local development only: accept empty or placeholder peppers instead of refusing to start |
 
 `FUSE_BASE_URL` is normalized by the server before links are generated. This removes escaped slash or backslash formatting artifacts and trailing slashes.
 
@@ -286,6 +296,8 @@ FUSE_BASE_URL=https://files.example.com
 ```
 
 If either TLS variable is missing, Fuse starts in HTTP mode.
+
+When a reverse proxy terminates TLS, set `FUSE_HSTS=true` so Fuse still sends `Strict-Transport-Security`; only do this once every path to the site is HTTPS.
 
 ## Development Commands
 

@@ -51,6 +51,16 @@ ensureColumn("account_id", "account_id TEXT");
 // server stores but cannot read. NULL for anonymous or pre-Tier-2 fuses.
 ensureColumn("vault_blob", "vault_blob TEXT");
 
+// Rows written before expiry validation existed may hold a value SQLite cannot
+// parse. Treat those as "no expiry" once: the atomic download guard compares
+// datetime(expires_at), which is NULL for such a value, so they would otherwise
+// fail every reservation and be blown on first access.
+db.exec(`
+  UPDATE fuses
+  SET expires_at = NULL
+  WHERE expires_at IS NOT NULL AND datetime(expires_at) IS NULL
+`);
+
 db.exec(`
   CREATE TABLE IF NOT EXISTS accounts (
     id          TEXT PRIMARY KEY,
@@ -93,9 +103,25 @@ const insert = db.prepare(`
 
 const getById = db.prepare("SELECT * FROM fuses WHERE id = ?");
 
-const incrementDownloads = db.prepare(`
-  UPDATE fuses SET download_count = download_count + 1 WHERE id = ?
+// Atomically claims a download slot. Returns changes = 1 only when the fuse is
+// live, unexpired and below its limit, so concurrent downloads cannot overshoot
+// a maxDownloads setting. Callers must branch on the result.
+const reserveDownloadSlot = db.prepare(`
+  UPDATE fuses
+  SET download_count = download_count + 1
+  WHERE id = ?
+    AND blown = 0
+    AND (
+      expires_at IS NULL
+      OR datetime(expires_at) IS NULL
+      OR datetime(expires_at) > datetime('now')
+    )
+    AND (max_downloads IS NULL OR download_count < max_downloads)
 `);
+
+// Bytes currently retained for live fuses; used with the in-memory in-progress
+// chunk sessions to enforce the total storage budget.
+const getLiveSize = db.prepare("SELECT COALESCE(SUM(size), 0) AS total FROM fuses WHERE blown = 0");
 
 const blowFuse = db.prepare("UPDATE fuses SET blown = 1 WHERE id = ?");
 
@@ -155,7 +181,8 @@ module.exports = {
   db,
   insert,
   getById,
-  incrementDownloads,
+  reserveDownloadSlot,
+  getLiveSize,
   blowFuse,
   markClaimed,
   getExpired,
