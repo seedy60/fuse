@@ -1,9 +1,9 @@
 (function () {
   "use strict";
 
-  // Shared with the upload page (app.js, Phase 6) so an upload made while the
-  // dashboard tab is open is attributed to the account. sessionStorage clears on
-  // tab close, which suits a shared machine.
+  // Shared with the upload page (app.js), so an upload made while the dashboard
+  // tab is open counts for the account. sessionStorage clears on tab close, which
+  // suits a shared machine.
   const SESSION_KEY = "fuseAccountSession";
 
   // --- Elements ---
@@ -44,8 +44,8 @@
   const deleteError = document.getElementById("delete-error");
   const dashboardStatus = document.getElementById("dashboard-status");
 
-  // Held only in memory between account creation and the save-confirmation step;
-  // never persisted, matching the server which never stores it either.
+  // Kept in memory between account creation and the save confirmation. Never
+  // stored, just as the server never stores it.
   let pendingNumber = "";
   // How many digits to generate; refreshed from /api/config (server-advertised).
   let accountNumberDigits = 20;
@@ -86,6 +86,13 @@
     [gateView, createdView, dashboardView].forEach(function (v) {
       v.hidden = v !== view;
     });
+  }
+
+  // Empties the dashboard. The items, and the decrypted secrets their buttons
+  // hold in their closures, go with the DOM nodes, so a later session cannot
+  // click a stale Copy link button.
+  function clearDashboard() {
+    if (fuseList) fuseList.innerHTML = "";
   }
 
   // --- Session ---
@@ -171,6 +178,7 @@
   // --- View transitions ---
 
   function showGate(message) {
+    clearDashboard();
     showView(gateView);
     loginNumber.value = "";
     loginNumber.removeAttribute("aria-invalid");
@@ -182,14 +190,17 @@
     gateHeading.focus();
   }
 
-  function goToDashboard() {
+  async function goToDashboard() {
     deleteForm.hidden = true;
     deleteNumber.value = "";
     setError(deleteError, "");
     deleteConfirmBtn.disabled = false;
+    // The dashboard stays hidden until this account's list has rendered, so no
+    // item from the previous session can be clicked in the gap.
+    const ready = await loadFuses();
+    if (!ready) return;
     showView(dashboardView);
     dashboardHeading.focus();
-    loadFuses();
   }
 
   // --- Create ---
@@ -325,6 +336,7 @@
   // --- Dashboard ---
 
   async function loadFuses() {
+    clearDashboard();
     announce(dashboardStatus, "Loading your fuses.");
     let data;
     try {
@@ -332,18 +344,17 @@
       if (resp.status === 401) {
         clearSession();
         showGate("Your session expired. Please log in again.");
-        return;
+        return false;
       }
       data = await resp.json().catch(function () { return {}; });
       if (!resp.ok) throw new Error(data.error || "Could not load your fuses.");
     } catch (err) {
-      fuseList.innerHTML = "";
       const p = document.createElement("p");
       p.className = "field-error";
       p.setAttribute("role", "alert");
       p.textContent = err.message;
       fuseList.appendChild(p);
-      return;
+      return true;
     }
 
     const fuses = data.fuses || [];
@@ -361,6 +372,7 @@
       }
     }
     renderFuses(fuses);
+    return true;
   }
 
   function buildMeta(fuse) {
@@ -485,8 +497,15 @@
   refreshBtn.addEventListener("click", function () { loadFuses(); });
 
   logoutBtn.addEventListener("click", function () {
+    // Clear the browser copy first, so a slow or offline network cannot leave the
+    // user logged in. Then ask the server to refuse this token; a failed call only
+    // leaves a copied token valid until it expires.
+    const headers = authHeaders();
     clearSession();
     showGate("You are logged out.");
+    fetch("api/account/logout", { method: "POST", headers: headers }).catch(function () {
+      // The local session is already gone.
+    });
   });
 
   // --- Delete account ---

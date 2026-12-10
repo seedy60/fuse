@@ -1,15 +1,15 @@
-// Applies the operator-configured instance name (FUSE_INSTANCE_NAME) to the page
-// chrome. The name comes from /api/config; until it loads, the static "Fuse"
-// fallback in the markup is shown. Loaded before each page's own script so
-// window.FuseBranding is available synchronously to it.
+// Puts the configured instance name (FUSE_INSTANCE_NAME) into the page chrome.
+// The name comes from /api/config. Until it arrives, the static "Fuse" text in
+// the markup stays. Loaded before each page script so window.FuseBranding is
+// ready for it.
 (function () {
   "use strict";
 
   var DEFAULT = "Fuse";
 
-  // A <base href> (used for sub-path deploys) makes a fragment-only link like
-  // the skip link resolve against the base, not the current page. Re-anchor it
-  // to the current URL so "Skip to main content" still jumps within this page.
+  // A <base href> (for sub-path deploys) makes a fragment link such as the skip
+  // link resolve against the base, not this page. Point it at the current URL so
+  // the skip link still jumps within this page.
   var skip = document.querySelector("a.skip-link");
   if (skip) {
     var frag = skip.getAttribute("href");
@@ -30,7 +30,7 @@
       }
     }
 
-    // Fix up the static document title (dynamic titles read FuseBranding.name).
+    // Update the static document title. Dynamic titles read FuseBranding.name.
     if (instance !== DEFAULT && document.title.indexOf(DEFAULT) !== -1) {
       document.title = document.title.split(DEFAULT).join(instance);
     }

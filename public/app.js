@@ -27,6 +27,7 @@
   const maxDownloadsError = document.getElementById("max-downloads-error");
   const passwordField = document.getElementById("password");
   const claimRequiredField = document.getElementById("claim-required");
+  const kemNotice = document.getElementById("kem-notice");
 
   const progressArea = document.getElementById("progress-area");
   const progressFill = document.getElementById("progress-fill");
@@ -83,9 +84,9 @@
   }
   const DEFAULT_UPLOAD_CHUNK_SIZE = 33554432;
   const ACCOUNT_SESSION_KEY = "fuseAccountSession";
-  // Above this size, stream the download straight to disk (File System Access)
-  // to dodge the browser's ~2 GiB blob-download limit. Smaller files use the
-  // seamless anchor download — no save dialog, no file-access prompt.
+  // Above this size, stream the download straight to disk (File System Access),
+  // which avoids the browser's ~2 GiB blob limit. Smaller files use an anchor
+  // download, with no save dialog and no file-access prompt.
   const STREAM_TO_DISK_THRESHOLD = 1610612736; // 1.5 GiB
 
   let selectedFile = null;
@@ -116,10 +117,18 @@
     maxSizeDisplay.textContent = formatSize(bytes);
   }
 
+  // Set from /api/config. ML-KEM-768 unless the server says otherwise.
+  let configuredKem = "ML-KEM-768";
+  // True when /api/config says ML-KEM is required. Then a browser without the
+  // algorithm cannot start an upload at all.
+  let configuredKemRequired = false;
+  // null until the browser probe has run.
+  let kemSupported = null;
+
   async function loadConfig() {
     try {
       const response = await fetch("api/config", { method: "GET" });
-      if (!response.ok) return;
+      if (!response.ok) throw new Error("config unavailable");
       const config = await response.json();
       if (Number.isFinite(config.maxFileSize) && config.maxFileSize > 0) {
         configuredMaxFileSize = config.maxFileSize;
@@ -131,9 +140,67 @@
       if (typeof config.requireClaimCodeDefault === "boolean") {
         claimRequiredField.checked = config.requireClaimCodeDefault;
       }
+      if (config.kem === "ML-KEM-768" || config.kem === "ML-KEM-1024") {
+        configuredKem = config.kem;
+      }
+      configuredKemRequired = config.kemRequired === true;
     } catch (_) {
-      // Keep fallback text when config is unavailable.
+      // Keep the defaults when config is unavailable.
     }
+    // Runs before the form can be submitted, so the browser is checked before
+    // any encryption or upload starts.
+    await refreshKemSupport();
+  }
+
+  // Probes the browser once (crypto.js caches the answer) and applies the
+  // server's setting to the form.
+  async function refreshKemSupport() {
+    let supported = false;
+    try {
+      supported = await FuseCrypto.supportsKem(configuredKem);
+    } catch (_) {
+      supported = false;
+    }
+    kemSupported = supported;
+    renderKemNotice();
+    syncUploadButton();
+    return supported;
+  }
+
+  function kemBlockedMessage() {
+    return "This browser cannot use " + configuredKem + ". This server requires ML-KEM, so uploads are blocked here. Use a browser with ML-KEM, such as Chrome 156 or Edge 155 or later.";
+  }
+
+  // Shown on the form, before a file is chosen, so nobody learns about the
+  // limit after the upload starts.
+  function renderKemNotice() {
+    if (!kemNotice) return;
+    if (kemSupported !== false) {
+      kemNotice.hidden = true;
+      kemNotice.textContent = "";
+      return;
+    }
+    kemNotice.hidden = false;
+    kemNotice.className = configuredKemRequired ? "hint field-error" : "hint";
+    kemNotice.textContent = configuredKemRequired
+      ? kemBlockedMessage()
+      : "This browser has no ML-KEM, so the file will use AES-256-GCM alone, with no post-quantum layer.";
+  }
+
+  // One place decides whether the submit button is usable.
+  function syncUploadButton() {
+    if (configuredKemRequired && kemSupported === false) {
+      uploadBtn.disabled = true;
+      uploadBtnText.textContent = "ML-KEM required";
+      return;
+    }
+    if (!selectedFile) {
+      uploadBtn.disabled = true;
+      uploadBtnText.textContent = "Select a file first";
+      return;
+    }
+    uploadBtn.disabled = false;
+    uploadBtnText.textContent = "Encrypt & Upload";
   }
 
   function toLocalDateInputValue(date) {
@@ -244,8 +311,8 @@
   });
 
   // --- Drop Zone ---
-  // The drop zone is a <label for="file-input">, so clicking/Enter/Space on it
-  // is handled natively via the associated input. We only need drag-drop wiring.
+  // The drop zone is a <label for="file-input">, so the browser handles click,
+  // Enter and Space. This only adds drag and drop.
 
   dropZone.addEventListener("dragover", function (e) {
     e.preventDefault();
@@ -285,8 +352,7 @@
     selectedFileName.textContent = file.name;
     selectedFileSize.textContent = formatSize(file.size);
     fileSelected.hidden = false;
-    uploadBtn.disabled = false;
-    uploadBtnText.textContent = "Encrypt & Upload";
+    syncUploadButton();
   }
 
   function clearSelectedFile() {
@@ -294,8 +360,7 @@
     selectedFileName.textContent = "";
     selectedFileSize.textContent = "";
     fileSelected.hidden = true;
-    uploadBtn.disabled = true;
-    uploadBtnText.textContent = "Select a file first";
+    syncUploadButton();
   }
 
   // --- Upload ---
@@ -310,6 +375,19 @@
     if (!selectedFile) {
       showFormError("Please choose a file to share.");
       fileInput.focus();
+      return;
+    }
+
+    // Check the browser before any encryption or network use. The probe is
+    // cached, and a browser without ML-KEM is refused here while the server
+    // requires it.
+    if (kemSupported === null) {
+      await refreshKemSupport();
+    }
+    if (configuredKemRequired && kemSupported === false) {
+      renderKemNotice();
+      showFormError(kemBlockedMessage());
+      announceUploadStatus("Upload blocked: this browser has no ML-KEM.");
       return;
     }
 
@@ -376,9 +454,9 @@
     setProgress(progressFill, 10, "Encrypting file in your browser");
 
     try {
-      // 1. Generate a per-file key. It lives only in the share-link fragment.
-      const key = await FuseCrypto.generateKey();
-      const keyString = await FuseCrypto.exportKey(key);
+      // 1. Make the per-file key. v3 seals it with ML-KEM and keeps the KEM
+      //    private key in the link. A browser without ML-KEM gets v2 instead.
+      const envelope = await FuseCrypto.createFileEnvelope(uploadChunkPlaintextSize(), configuredKem, configuredKemRequired);
 
       // 2. Build upload metadata (independent of encryption).
       let expiresAt = null;
@@ -398,11 +476,11 @@
       };
 
       // 3. Encrypt and upload chunk-by-chunk so the whole file is never buffered.
-      const result = await encryptAndUpload(selectedFile, key, selectedFile.name, uploadOptions);
+      const result = await encryptAndUpload(selectedFile, envelope, selectedFile.name, uploadOptions);
       announceUploadStatus("Upload complete. Generating your share link.");
       setProgress(progressFill, 100, "Upload complete");
-      showResult(result, keyString);
-      await storeVaultEntry(result, keyString);
+      showResult(result, envelope.keyString, envelope.kind === "v3" ? configuredKem : "");
+      await storeVaultEntry(result, envelope.keyString);
     } catch (err) {
       const message = err && err.message
         ? err.message
@@ -411,7 +489,7 @@
       announceUploadStatus("Upload failed: " + message);
       setProgress(progressFill, 0, "");
       showProgressArea(false);
-      uploadBtn.disabled = false;
+      syncUploadButton();
       uploadBtn.focus();
     }
   });
@@ -429,11 +507,10 @@
     formData.append("claimRequired", uploadOptions.claimRequired);
   }
 
-  // Reads the optional account session shared with the account page (account.js,
-  // same sessionStorage key). When present, uploads are attributed to the
-  // account; absent or expired, the upload proceeds anonymously.
-  // The account session lives in sessionStorage (tab-only) or localStorage
-  // ("remember me"); read whichever is present and unexpired.
+  // Reads the account session shared with the account page (account.js, same
+  // key). With a session, uploads belong to the account. Without one, the upload
+  // stays anonymous. The session lives in sessionStorage, or in localStorage for
+  // "remember me".
   function readAccountSession() {
     const stores = [sessionStorage, localStorage];
     for (let i = 0; i < stores.length; i += 1) {
@@ -461,9 +538,9 @@
     return session ? (session.vaultKey || "") : "";
   }
 
-  // When logged in with a vault key, store an encrypted vault entry so the new
-  // fuse appears on the dashboard with a recoverable link. Best-effort and
-  // non-fatal — the share itself already works regardless.
+  // With a vault key, stores an encrypted entry so the fuse shows on the
+  // dashboard with a link that can be rebuilt. Best effort: the share works
+  // without it.
   async function storeVaultEntry(result, keyString) {
     const token = getAccountToken();
     const vaultKeyB64 = getAccountVaultKey();
@@ -550,10 +627,11 @@
     return Math.max(1, Math.min(FuseCrypto.DEFAULT_CHUNK_SIZE, configuredUploadChunkSize));
   }
 
-  async function encryptAndUpload(file, key, originalName, uploadOptions) {
-    const chunkSize = uploadChunkPlaintextSize();
-    const noncePrefix = FuseCrypto.randomNoncePrefix();
-    const header = FuseCrypto.buildHeader(chunkSize, noncePrefix);
+  async function encryptAndUpload(file, envelope, originalName, uploadOptions) {
+    const key = envelope.key;
+    const header = envelope.header;
+    const noncePrefix = envelope.noncePrefix;
+    const chunkSize = envelope.chunkSize;
     const numChunks = Math.max(1, Math.ceil(file.size / chunkSize));
     const encryptedTotal = header.length + file.size + numChunks * FuseCrypto.TAG_BYTES;
 
@@ -613,8 +691,8 @@
 
     for (let index = 0; index < numChunks; index += 1) {
       const record = await encryptChunkAt(file, key, noncePrefix, index, chunkSize, numChunks);
-      // The v2 header rides along with the first chunk so the assembled file
-      // starts with it.
+      // The header rides along with the first chunk so the stored file starts
+      // with it.
       const filePart = index === 0 ? new Blob([header, record]) : new Blob([record]);
 
       const formData = new FormData();
@@ -694,7 +772,7 @@
     }
   }
 
-  function showResult(result, keyString) {
+  function showResult(result, keyString, kemName) {
     currentFuseId = result.id;
     currentOwnerToken = result.ownerToken || "";
 
@@ -720,6 +798,9 @@
     addDetail("Download limit", downloadLimit > 0 ? String(downloadLimit) : "Unlimited");
     addDetail("Password", passwordField.value ? "Yes" : "No");
     addDetail("Claim code", result.claimRequired ? "Required on first download" : "Not required");
+    addDetail("Encryption", kemName
+      ? "AES-256-GCM + " + kemName
+      : "AES-256-GCM only. This browser has no ML-KEM, so the file has no post-quantum layer.");
 
     showView(resultView);
     document.title = "Share link ready \u2014 " + instanceName();
@@ -984,10 +1065,10 @@
       if (downloadDirectBtn) downloadDirectBtn.disabled = false;
     }
 
-    // Only for large files: choose the destination now — while the click's user
-    // activation is fresh — and stream to disk, dodging the ~2 GiB blob-download
-    // limit. Cancelling aborts before any download starts. Smaller files skip the
-    // picker entirely and download seamlessly.
+    // Large files only: pick the destination now, while the click still counts as
+    // user activation, and stream to disk to get past the ~2 GiB blob limit. A
+    // cancel stops before any download starts. Smaller files skip the picker and
+    // download straight away.
     let fileHandle = null;
     if (window.showSaveFilePicker && currentDownloadState.size > STREAM_TO_DISK_THRESHOLD) {
       try {
@@ -1040,8 +1121,8 @@
         return;
       }
 
-      // Stream and decrypt chunk-by-chunk so the whole file is never held as one
-      // ArrayBuffer (which caps near 2 GiB). Auto-detects v2 vs legacy v1.
+      // Streams and decrypts chunk by chunk, so the whole file never sits in one
+      // ArrayBuffer. The format is read from the file itself.
       announceStatus(downloadStatus, "Downloading and decrypting.");
       let lastShownPercent = -1;
       const onProgress = function (loaded, total) {

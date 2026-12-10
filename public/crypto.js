@@ -1,17 +1,31 @@
-// Fuse client-side cryptography. Shared between the browser (loaded as a plain
-// <script>, exposes window.FuseCrypto) and Node (require, for unit tests).
+// Fuse client-side cryptography. The browser loads it as a plain script and
+// gets window.FuseCrypto. Node requires it for the tests.
 //
-// Format v2 — chunked AEAD (STREAM construction). The whole file is never held
-// in one buffer; each chunk is encrypted independently with AES-256-GCM:
+// The file is encrypted with AES-256-GCM, one record per chunk, so a big file
+// never sits in memory as one buffer. Two formats exist.
 //
-//   header(17): "FUSE"(4) | version=2(1) | chunkSize:u32be(4) | noncePrefix(8)
-//   per chunk i: ciphertext ‖ tag(16)   (ciphertext length == plaintext length)
-//     IV  = noncePrefix(8) ‖ uint32be(i)         unique per chunk (key is per-file)
-//     AAD = uint32be(i) ‖ finalFlag(1)           binds order + finality
+// v3, used when the browser has ML-KEM: the AES key comes from an ML-KEM shared
+// secret. The stored header carries the KEM ciphertext. The share link carries
+// the KEM private key, so the server holds nothing it can use.
 //
-// Reordering, truncation, or extension all flip the index/final the decryptor
-// feeds as AAD, so the GCM tag fails. Legacy v1 blobs (iv(12) ‖ ciphertext‖tag,
-// no header) are still decryptable via decryptLegacyBlob for existing links.
+//   header: "FUSE"(4) | 3(1) | chunkSize u32(4) | noncePrefix(8) |
+//           kemId(1) | ctLen u16(2) | kemCiphertext(1088 or 1568)
+//   key:    HKDF-SHA-256(kem shared secret, salt = noncePrefix)
+//
+// v2, a random AES-256 key carried in the link, with no KEM.
+//
+//   header: "FUSE"(4) | 2(1) | chunkSize u32(4) | noncePrefix(8)
+//
+// Both formats use the same record layout:
+//
+//   per chunk i: ciphertext | tag(16)
+//     IV  = noncePrefix(8) | uint32(i)
+//     AAD = uint32(i) | final flag(1)
+//
+// The index and the final flag are authenticated, so a reordered, cut, or
+// extended record fails its tag. The header feeds the key through noncePrefix
+// and the KEM ciphertext, so a changed header gives a failed tag. v1 blobs
+// (iv(12) | ciphertext | tag, no header) still decrypt, for old links.
 (function (root, factory) {
   if (typeof module === "object" && module.exports) {
     module.exports = factory(require("crypto").webcrypto || globalThis.crypto);
@@ -29,6 +43,13 @@
   const NONCE_PREFIX_BYTES = 8;
   const TAG_BYTES = 16;
   const DEFAULT_CHUNK_SIZE = 16 * 1024 * 1024; // 16 MiB plaintext per chunk
+  const VERSION_V3 = 3;
+  const V3_HEADER_BASE = 20; // magic + version + chunkSize + noncePrefix + kemId + ctLen
+  const KEM_ALGORITHMS = { 1: "ML-KEM-768", 2: "ML-KEM-1024" };
+  const KEM_IDS = { "ML-KEM-768": 1, "ML-KEM-1024": 2 };
+  const KEM_LABELS = { 1: "768", 2: "1024" };
+  const KEM_ID_BY_LABEL = { "768": 1, "1024": 2 };
+  const KEM_CT_BYTES = { 1: 1088, 2: 1568 };
 
   // --- base64url (used only for the small raw key) ---
 
@@ -93,14 +114,35 @@
   }
 
   function parseHeader(bytes) {
-    if (!isV2(bytes) || bytes.length < HEADER_SIZE) return null;
+    if (!bytes || bytes.length < 5) return null;
+    const isFuse = bytes[0] === MAGIC[0] && bytes[1] === MAGIC[1] &&
+      bytes[2] === MAGIC[2] && bytes[3] === MAGIC[3];
+    if (!isFuse) return null;
     const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-    return {
-      version: VERSION,
-      chunkSize: view.getUint32(5, false),
-      noncePrefix: bytes.slice(9, 17),
-      headerSize: HEADER_SIZE,
-    };
+    if (bytes[4] === VERSION && bytes.length >= HEADER_SIZE) {
+      return {
+        version: VERSION,
+        chunkSize: view.getUint32(5, false),
+        noncePrefix: bytes.slice(9, 17),
+        headerSize: HEADER_SIZE,
+      };
+    }
+    if (bytes[4] === VERSION_V3 && bytes.length >= V3_HEADER_BASE) {
+      const kemId = bytes[17];
+      const ciphertextBytes = KEM_CT_BYTES[kemId];
+      if (!ciphertextBytes) return null;
+      if (view.getUint16(18, false) !== ciphertextBytes) return null;
+      if (bytes.length < V3_HEADER_BASE + ciphertextBytes) return null;
+      return {
+        version: VERSION_V3,
+        kemId,
+        chunkSize: view.getUint32(5, false),
+        noncePrefix: bytes.slice(9, 17),
+        headerSize: V3_HEADER_BASE + ciphertextBytes,
+        kemCiphertext: bytes.slice(V3_HEADER_BASE, V3_HEADER_BASE + ciphertextBytes),
+      };
+    }
+    return null;
   }
 
   function chunkIv(noncePrefix, index) {
@@ -117,7 +159,152 @@
     return aad;
   }
 
-  // Returns a Uint8Array record (ciphertext ‖ tag).
+  // --- v3: ML-KEM key encapsulation ---
+
+  function uint16be(n) {
+    const out = new Uint8Array(2);
+    new DataView(out.buffer).setUint16(0, n >>> 0, false);
+    return out;
+  }
+
+  // A v3 link is "v3.768.<pkcs8 base64url>" or "v3.1024.<pkcs8 base64url>".
+  // A v2 link is the raw AES key in base64url. parseKeyString tells them apart.
+  function parseKeyString(keyString) {
+    if (typeof keyString !== "string") return null;
+    const match = /^v3\.(768|1024)\.([A-Za-z0-9_-]+)$/.exec(keyString);
+    if (!match) return null;
+    return { version: VERSION_V3, kemId: KEM_ID_BY_LABEL[match[1]], privateKey: match[2] };
+  }
+
+  function isV3(bytes) {
+    return bytes.length >= 5 &&
+      bytes[0] === MAGIC[0] && bytes[1] === MAGIC[1] &&
+      bytes[2] === MAGIC[2] && bytes[3] === MAGIC[3] &&
+      bytes[4] === VERSION_V3;
+  }
+
+  function buildV3Header(chunkSize, noncePrefix, kemId, kemCiphertext) {
+    const ciphertextBytes = KEM_CT_BYTES[kemId];
+    if (!ciphertextBytes || !kemCiphertext || kemCiphertext.length !== ciphertextBytes) {
+      throw new Error("The ML-KEM key material has the wrong size.");
+    }
+    const header = new Uint8Array(V3_HEADER_BASE + ciphertextBytes);
+    header.set(MAGIC, 0);
+    header[4] = VERSION_V3;
+    header.set(uint32be(chunkSize), 5);
+    header.set(noncePrefix, 9);
+    header[17] = kemId;
+    header.set(uint16be(ciphertextBytes), 18);
+    header.set(kemCiphertext, V3_HEADER_BASE);
+    return header;
+  }
+
+  async function deriveDemKey(sharedSecret, noncePrefix) {
+    const base = await subtle.importKey("raw", sharedSecret, "HKDF", false, ["deriveBits"]);
+    const bits = await subtle.deriveBits(
+      { name: "HKDF", hash: "SHA-256", salt: noncePrefix, info: new TextEncoder().encode("fuse-v3-dem") },
+      base,
+      256,
+    );
+    return subtle.importKey("raw", bits, { name: "AES-GCM" }, false, ["encrypt", "decrypt"]);
+  }
+
+  // Asks the browser for one key pair and one encapsulation. The result is
+  // cached, so a page that uploads many files probes the browser once.
+  const kemProbes = new Map();
+  function supportsKem(kemName) {
+    if (!KEM_IDS[kemName]) return Promise.resolve(false);
+    if (!kemProbes.has(kemName)) {
+      kemProbes.set(kemName, (async function () {
+        try {
+          const pair = await subtle.generateKey({ name: kemName }, true, ["encapsulateBits", "decapsulateBits"]);
+          const sealed = await subtle.encapsulateBits({ name: kemName }, pair.publicKey);
+          return new Uint8Array(sealed.sharedKey).length === 32;
+        } catch (_) {
+          return false;
+        }
+      })());
+    }
+    return kemProbes.get(kemName);
+  }
+
+  // Makes the key pair, seals a fresh AES key to it, and keeps the private key
+  // in the link. The server stores the header and the ciphertext, nothing else.
+  async function createV3File(chunkSize, kemName) {
+    const kemId = KEM_IDS[kemName];
+    if (!kemId) throw new Error("This browser cannot use " + kemName + ".");
+    const noncePrefix = randomNoncePrefix();
+    const pair = await subtle.generateKey({ name: kemName }, true, ["encapsulateBits", "decapsulateBits"]);
+    const sealed = await subtle.encapsulateBits({ name: kemName }, pair.publicKey);
+    const kemCiphertext = new Uint8Array(sealed.ciphertext);
+    const key = await deriveDemKey(new Uint8Array(sealed.sharedKey), noncePrefix);
+    const privateKey = await subtle.exportKey("pkcs8", pair.privateKey);
+    const keyString = "v3." + KEM_LABELS[kemId] + "." + bufferToBase64Url(privateKey);
+    return {
+      kind: "v3",
+      key,
+      keyString,
+      noncePrefix,
+      chunkSize,
+      header: buildV3Header(chunkSize, noncePrefix, kemId, kemCiphertext),
+    };
+  }
+
+  async function createV2File(chunkSize) {
+    const key = await generateKey();
+    const keyString = await exportKey(key);
+    const noncePrefix = randomNoncePrefix();
+    return {
+      kind: "v2",
+      key,
+      keyString,
+      noncePrefix,
+      chunkSize,
+      header: buildHeader(chunkSize, noncePrefix),
+    };
+  }
+
+  // v3 when the browser supports the configured KEM, v2 otherwise. With
+  // requireKem, a browser without the KEM gets an error instead of v2.
+  async function createFileEnvelope(chunkSize, kemName, requireKem) {
+    if (await supportsKem(kemName)) return createV3File(chunkSize, kemName);
+    if (requireKem) {
+      throw new Error("This browser cannot use " + kemName + ", and this server requires ML-KEM.");
+    }
+    return createV2File(chunkSize);
+  }
+
+  // Rebuilds the AES key from the header and the link. The KEM ciphertext is
+  // part of the input, so a swapped file or a swapped link fails here or at the
+  // first tag check.
+  async function keyForHeader(header, keyString) {
+    const parsed = parseKeyString(keyString || "");
+    if (!parsed) {
+      throw new Error("This link has no ML-KEM key. Ask the sender for the full link.");
+    }
+    if (parsed.kemId !== header.kemId) {
+      throw new Error("The link key does not match this file.");
+    }
+    const kemName = KEM_ALGORITHMS[header.kemId];
+    const privateKey = await subtle.importKey(
+      "pkcs8",
+      base64UrlToBuffer(parsed.privateKey),
+      { name: kemName },
+      false,
+      ["decapsulateBits"],
+    );
+    const shared = await subtle.decapsulateBits({ name: kemName }, privateKey, header.kemCiphertext);
+    return deriveDemKey(new Uint8Array(shared), header.noncePrefix);
+  }
+
+  async function importRawLinkKey(keyString) {
+    if (parseKeyString(keyString)) {
+      throw new Error("The link key is for a newer file format than this file.");
+    }
+    return importKey(keyString);
+  }
+
+  // Returns a Uint8Array record (ciphertext then tag).
   async function encryptChunk(key, noncePrefix, index, isFinal, plaintext) {
     const result = await subtle.encrypt(
       { name: "AES-GCM", iv: chunkIv(noncePrefix, index), additionalData: chunkAad(index, isFinal), tagLength: 128 },
@@ -137,7 +324,7 @@
     return new Uint8Array(result);
   }
 
-  // Legacy v1: iv(12) ‖ ciphertext‖tag, no AAD. For links created before v2.
+  // Legacy v1: iv(12), ciphertext, tag, and no AAD. For links made before v2.
   async function decryptLegacyBlob(combinedBuffer, key) {
     const combined = new Uint8Array(combinedBuffer);
     const iv = combined.slice(0, 12);
@@ -184,8 +371,7 @@
     return out;
   }
 
-  async function decryptV2Whole(bytes, key) {
-    const header = parseHeader(bytes);
+  async function decryptWhole(bytes, header, key) {
     const recordSize = header.chunkSize + TAG_BYTES;
     const parts = [];
     let offset = header.headerSize;
@@ -200,27 +386,25 @@
     return new Blob(parts);
   }
 
-  // Decrypts a fully-buffered blob — for the no-stream fallback, and for legacy
-  // v1 which must be read whole anyway.
+  // Decrypts a blob that is already in memory. Used by the no-stream fallback and
+  // for legacy v1, which has to be read whole.
   async function decryptBufferToBlob(bytesLike, keyString) {
-    const key = await importKey(keyString);
     const bytes = bytesLike instanceof Uint8Array ? bytesLike : new Uint8Array(bytesLike);
-    if (isV2(bytes)) return decryptV2Whole(bytes, key);
-    return new Blob([await decryptLegacyBlob(bytes, key)]);
+    const header = parseHeader(bytes);
+    if (header) {
+      const key = header.version === VERSION_V3 ? await keyForHeader(header, keyString) : await importRawLinkKey(keyString);
+      return decryptWhole(bytes, header, key);
+    }
+    return new Blob([await decryptLegacyBlob(bytes, await importRawLinkKey(keyString))]);
   }
 
-  // Streams an encrypted response body and decrypts it chunk-by-chunk into a
-  // Blob, so the whole file is never held as one ArrayBuffer (~2 GiB cap). The
-  // record still buffered at end-of-stream is the final one — that is how exact
-  // size-multiples are disambiguated. onProgress(received, total) reports the
-  // encrypted bytes pulled so far. Auto-detects v2 vs legacy v1.
-  // Streams an encrypted response body and decrypts it chunk-by-chunk, invoking
-  // onChunk(plaintextUint8Array) for each — so the consumer can write straight to
-  // disk (no in-memory blob, no ~2 GiB cap) or accumulate. onChunk may be async.
-  // The record still buffered at end-of-stream is the final one (handles exact
-  // size-multiples). onProgress(received, total) reports encrypted bytes pulled.
+  // Streams an encrypted response body and decrypts it chunk by chunk, calling
+  // onChunk(plaintext) for each one. onChunk may be async, so the caller can write
+  // straight to disk or collect the parts. The record still in the queue at the
+  // end of the stream is the final one, which handles files that are an exact
+  // multiple of the record size. onProgress(received, total) reports the encrypted
+  // bytes so far. Handles v3, v2 and legacy v1.
   async function decryptStream(stream, keyString, onProgress, total, onChunk) {
-    const key = await importKey(keyString);
     const reader = stream.getReader();
     const queue = [];
     let queuedLen = 0;
@@ -238,20 +422,45 @@
       return true;
     }
 
-    while (queuedLen < HEADER_SIZE) {
-      if (!(await readMore())) break;
+    // The header size depends on the version, so read the version byte first,
+    // then enough bytes for that version's header.
+    async function readHeader() {
+      while (queuedLen < 5) {
+        if (!(await readMore())) return null;
+      }
+      const first = peekBytes(queue, 5);
+      const isFuse = first[0] === MAGIC[0] && first[1] === MAGIC[1] &&
+        first[2] === MAGIC[2] && first[3] === MAGIC[3];
+      if (!isFuse) return null;
+      let need = first[4] === VERSION ? HEADER_SIZE : 0;
+      if (first[4] === VERSION_V3) {
+        while (queuedLen < V3_HEADER_BASE) {
+          if (!(await readMore())) return null;
+        }
+        const base = peekBytes(queue, V3_HEADER_BASE);
+        const ciphertextBytes = KEM_CT_BYTES[base[17]];
+        if (!ciphertextBytes) return null;
+        need = V3_HEADER_BASE + ciphertextBytes;
+      }
+      if (!need) return null;
+      while (queuedLen < need) {
+        if (!(await readMore())) break;
+      }
+      return parseHeader(peekBytes(queue, need));
     }
-    const head = peekBytes(queue, HEADER_SIZE);
-    const header = isV2(head) ? parseHeader(head) : null;
+
+    const header = await readHeader();
 
     if (!header) {
       while (await readMore()) { /* drain legacy body */ }
-      await onChunk(await decryptLegacyBlob(pullBytes(queue, queuedLen), key));
+      const legacyKey = await importRawLinkKey(keyString);
+      await onChunk(await decryptLegacyBlob(pullBytes(queue, queuedLen), legacyKey));
       return;
     }
 
     pullBytes(queue, header.headerSize);
     queuedLen -= header.headerSize;
+    const key = header.version === VERSION_V3 ? await keyForHeader(header, keyString) : await importRawLinkKey(keyString);
     const recordSize = header.chunkSize + TAG_BYTES;
     let index = 0;
 
@@ -278,15 +487,15 @@
     return new Blob(parts);
   }
 
-  // --- Accounts: key derivation + vault (Tier 2, zero-knowledge) ---
+  // --- Accounts: key derivation and vault ---
 
   const PBKDF2_ITERATIONS = 600000;
   const ACCOUNT_NUMBER_DIGITS = 20;
   const textEncoder = new TextEncoder();
   const textDecoder = new TextDecoder();
 
-  // Client-side account number (CSPRNG, rejection sampling — no modulo bias).
-  // Generated in the browser so the server never sees it.
+  // Client-side account number, made in the browser so the server never sees it.
+  // Rejection sampling keeps the digit distribution even.
   function generateAccountNumber(digits) {
     const want = digits || ACCOUNT_NUMBER_DIGITS;
     let number = "";
@@ -322,8 +531,8 @@
     return { authenticator: bufferToBase64Url(authBits), vaultKey: await importVaultKey(vaultKeyB64), vaultKeyB64 };
   }
 
-  // A vault entry seals a fuse's secrets (key, owner token, name, url) under the
-  // vault key: AES-GCM with a per-entry IV, returned as base64url(iv ‖ ct‖tag).
+  // Seals a fuse's secrets (key, owner token, name, url) under the vault key with
+  // AES-GCM and a per-entry IV. Returns base64url(iv, ct, tag).
   async function encryptVaultEntry(vaultKey, plaintextString) {
     const iv = new Uint8Array(12);
     webcrypto.getRandomValues(iv);
@@ -342,9 +551,11 @@
 
   return {
     MAGIC, VERSION, HEADER_SIZE, NONCE_PREFIX_BYTES, TAG_BYTES, DEFAULT_CHUNK_SIZE,
+    VERSION_V3, V3_HEADER_BASE, KEM_ALGORITHMS, KEM_IDS, KEM_CT_BYTES,
     bufferToBase64Url, base64UrlToBuffer,
     generateKey, exportKey, importKey, randomNoncePrefix,
-    uint32be, buildHeader, isV2, parseHeader, chunkIv, chunkAad,
+    uint32be, uint16be, buildHeader, isV2, isV3, buildV3Header, parseHeader, chunkIv, chunkAad,
+    parseKeyString, supportsKem, createV3File, createV2File, createFileEnvelope, deriveDemKey,
     encryptChunk, decryptChunk, decryptLegacyBlob,
     decryptBufferToBlob, decryptStream, decryptStreamToBlob,
     generateAccountNumber, deriveAccountKeys, importVaultKey,

@@ -42,23 +42,33 @@ ensureColumn("claim_required", "claim_required INTEGER NOT NULL DEFAULT 1");
 ensureColumn("claimed", "claimed INTEGER NOT NULL DEFAULT 0");
 ensureColumn("claimed_at", "claimed_at TEXT");
 
-// Optional, privacy-first accounts. A fuse may belong to an account (account_id)
-// or stay anonymous (NULL). Accounts store only one-way values: a peppered HMAC
-// for O(1) login lookup and an argon2id hash for verification. The 16/20-digit
-// account number itself is never stored.
+// Optional accounts. A fuse can belong to an account (account_id) or stay
+// anonymous (NULL). Accounts store one-way values only: a peppered HMAC for the
+// login lookup and an argon2id hash for the check. The account number is never
+// stored.
 ensureColumn("account_id", "account_id TEXT");
-// Tier 2: a client-encrypted vault entry ({key, ownerToken, name, url}) the
-// server stores but cannot read. NULL for anonymous or pre-Tier-2 fuses.
+// A client-encrypted vault entry ({key, ownerToken, name, url}) that the server
+// stores and cannot read. NULL for anonymous fuses and for fuses made before the
+// vault existed.
 ensureColumn("vault_blob", "vault_blob TEXT");
 
-// Rows written before expiry validation existed may hold a value SQLite cannot
-// parse. Treat those as "no expiry" once: the atomic download guard compares
-// datetime(expires_at), which is NULL for such a value, so they would otherwise
-// fail every reservation and be blown on first access.
+// Older rows may hold an expiry value SQLite cannot parse. Treat those as "no
+// expiry" once: the download guard compares datetime(expires_at), which is NULL
+// for such a value, so they would fail every reservation and be blown on first
+// access.
 db.exec(`
   UPDATE fuses
   SET expires_at = NULL
   WHERE expires_at IS NOT NULL AND datetime(expires_at) IS NULL
+`);
+
+// Rows written before claim codes existed have claim_required = 1 (the column
+// default) and no code hash, so nobody could ever unlock them. Mark them claimed
+// once. The download route also treats a missing hash as claimed.
+db.exec(`
+  UPDATE fuses
+  SET claimed = 1, claimed_at = COALESCE(claimed_at, datetime('now'))
+  WHERE claimed = 0 AND claim_code_hash IS NULL
 `);
 
 db.exec(`
@@ -71,6 +81,26 @@ db.exec(`
 `);
 
 db.exec("CREATE INDEX IF NOT EXISTS idx_fuses_account ON fuses(account_id)");
+
+// Account sessions are signed tokens, not rows, so a logout has to remember the
+// one token it must refuse until that token would have expired anyway. Only
+// logged-out tokens are stored, keyed by an unsalted hash of the token.
+db.exec(`
+  CREATE TABLE IF NOT EXISTS revoked_sessions (
+    token_hash TEXT PRIMARY KEY,
+    expires_at INTEGER NOT NULL
+  )
+`);
+
+const revokeSession = db.prepare(
+  "INSERT OR REPLACE INTO revoked_sessions (token_hash, expires_at) VALUES (?, ?)",
+);
+
+const isSessionRevoked = db.prepare(
+  "SELECT 1 AS revoked FROM revoked_sessions WHERE token_hash = ? AND expires_at > ?",
+);
+
+const pruneRevokedSessions = db.prepare("DELETE FROM revoked_sessions WHERE expires_at <= ?");
 
 const insert = db.prepare(`
   INSERT INTO fuses (
@@ -103,9 +133,9 @@ const insert = db.prepare(`
 
 const getById = db.prepare("SELECT * FROM fuses WHERE id = ?");
 
-// Atomically claims a download slot. Returns changes = 1 only when the fuse is
-// live, unexpired and below its limit, so concurrent downloads cannot overshoot
-// a maxDownloads setting. Callers must branch on the result.
+// Takes a download slot in one statement. changes = 1 only when the fuse is live,
+// unexpired and below its limit, so two downloads cannot pass maxDownloads
+// together. Callers must branch on the result.
 const reserveDownloadSlot = db.prepare(`
   UPDATE fuses
   SET download_count = download_count + 1
@@ -119,9 +149,12 @@ const reserveDownloadSlot = db.prepare(`
     AND (max_downloads IS NULL OR download_count < max_downloads)
 `);
 
-// Bytes currently retained for live fuses; used with the in-memory in-progress
-// chunk sessions to enforce the total storage budget.
-const getLiveSize = db.prepare("SELECT COALESCE(SUM(size), 0) AS total FROM fuses WHERE blown = 0");
+// Bytes on disk for stored fuses, used with the in-progress chunk sessions to
+// enforce the total storage budget. Every row counts, blown ones included: a row
+// exists only while its file may still be on disk, because cleanupFuse,
+// endDownload and sweepBlownFuses delete a row only after the unlink succeeds. A
+// blown fuse with a stalled download therefore still holds its bytes in the sum.
+const getLiveSize = db.prepare("SELECT COALESCE(SUM(size), 0) AS total FROM fuses");
 
 const blowFuse = db.prepare("UPDATE fuses SET blown = 1 WHERE id = ?");
 
@@ -142,6 +175,12 @@ const getExpired = db.prepare(`
 
 const getAll = db.prepare("SELECT * FROM fuses WHERE blown = 0");
 
+// Rows already blown whose file may still be on disk, so a cleanup pass after a
+// restart finishes the unlink the previous process did not get to.
+const getBlown = db.prepare("SELECT * FROM fuses WHERE blown = 1");
+
+const deleteById = db.prepare("DELETE FROM fuses WHERE id = ?");
+
 // --- Accounts ---
 
 const insertAccount = db.prepare(`
@@ -155,15 +194,15 @@ const getAccountById = db.prepare("SELECT * FROM accounts WHERE id = ?");
 
 const deleteAccount = db.prepare("DELETE FROM accounts WHERE id = ?");
 
-// Associates an already-stored fuse with an account. Kept separate from `insert`
-// so the anonymous upload path is untouched.
+// Links a stored fuse to an account. Kept apart from `insert` so the anonymous
+// upload path stays as it is.
 const setFuseAccount = db.prepare("UPDATE fuses SET account_id = ? WHERE id = ?");
 
 // Stores a client-encrypted vault entry, scoped to the owning account.
 const setFuseVault = db.prepare("UPDATE fuses SET vault_blob = ? WHERE id = ? AND account_id = ?");
 
-// Live fuses for the dashboard (newest first). Expired-but-not-yet-purged rows
-// are filtered by the server using the same availability check downloads use.
+// Live fuses for the dashboard, newest first. Rows that have expired but are not
+// purged yet are filtered by the server with the same check downloads use.
 const getActiveFusesByAccount = db.prepare(`
   SELECT * FROM fuses
   WHERE account_id = ? AND blown = 0
@@ -175,7 +214,6 @@ const getFusesByAccount = db.prepare("SELECT * FROM fuses WHERE account_id = ?")
 
 const getFuseByIdAndAccount = db.prepare("SELECT * FROM fuses WHERE id = ? AND account_id = ?");
 
-const deleteFusesByAccount = db.prepare("DELETE FROM fuses WHERE account_id = ?");
 
 module.exports = {
   db,
@@ -187,6 +225,8 @@ module.exports = {
   markClaimed,
   getExpired,
   getAll,
+  getBlown,
+  deleteById,
   insertAccount,
   getAccountByLookup,
   getAccountById,
@@ -196,5 +236,7 @@ module.exports = {
   getActiveFusesByAccount,
   getFusesByAccount,
   getFuseByIdAndAccount,
-  deleteFusesByAccount,
+  revokeSession,
+  isSessionRevoked,
+  pruneRevokedSessions,
 };

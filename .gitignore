@@ -4,3 +4,4 @@ fuse.db
 fuse.db-shm
 fuse.db-wal
 .env
+.freebuff/

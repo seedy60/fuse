@@ -1,293 +1,230 @@
 # Fuse
 
-File uploading with security and encryption.
+File transfer with security and encryption.
 
 ## Introduction
 
-Fuse is a Node.js web service for private and secure file sharing.
+Fuse is a Node.js web service for sending files privately.
 
-Your browser encrypts the file before upload. The server stores encrypted bytes only. The decryption key is kept in the URL fragment (`#...`), so it is not sent to the server.
+Your browser encrypts a file before it leaves your computer. The server stores encrypted bytes and nothing else. The key that opens the file sits in the link fragment, the part after the `#`, which browsers never send to a server. Anyone with the full link can open the file, so send the link and any code or password over a different path.
 
-You can set files to expire, limit downloads, add an optional password, and optionally track your shares with a private account that needs no email or personal details.
+You can set files to expire, limit the number of downloads, add a password, and require a claim code on the first download. Accounts are optional and need no email address or personal details.
+
+## Encryption
+
+Files are encrypted with AES-256-GCM and uploaded in chunks, so a large file never sits in memory as one buffer. Each chunk is sealed on its own with its position and a final chunk marker authenticated. A reordered, cut, or extended file fails to decrypt.
+
+On browsers that have ML-KEM in WebCrypto, which is Chrome 156 and later and Edge 155 and later, Fuse seals the AES key with ML-KEM before upload. The KEM ciphertext goes into the encrypted header and the KEM private key goes into the link. The server stores both and can use neither, so it still cannot read a file.
+
+Set `FUSE_KEM` to `ml-kem-1024` for the NIST category 5 parameter set. The default is `ml-kem-768`.
+
+Firefox 157 and WebKit 27.2 do not have ML-KEM in WebCrypto at the time of writing. The upload form checks the browser when the page loads, and says there that the file will use AES-256-GCM alone, so you know before the upload starts. The share screen repeats it.
+
+Set `FUSE_KEM_REQUIRED=true` to refuse those browsers instead. The form then shows why it blocked the upload, with a link to the browser list above, and the upload never starts. The server cannot check this itself, because it never parses the file. It only tells the page what the setting is, so a browser with a changed client script can still send a v2 file.
+
+Downloads read the format from the file itself, so links made before this change, links made without ML-KEM, and links made with either parameter set all keep working.
+
+The decryption key never crosses the network in a way that the server can read, and the server never has a copy of it.
 
 ## Features
 
-### Browser-side encryption
+### Share links
 
-- Files are encrypted in the browser with the Web Crypto API using AES-256-GCM.
-- The encryption key is placed in the URL fragment (`#...`), which is not sent to the server.
-- The server never stores decrypted file content.
+- Expiry after a number of days, or on a specific date.
+- An optional maximum download count.
+- An optional password, hashed on the server with Argon2id.
+- An optional claim code that is needed for the first download. Claim codes are hashed with Argon2id too.
+- A one-time owner revoke token that blows the fuse at once.
+- Automatic removal of expired and fully downloaded fuses.
 
-### Large file support
+### Accounts
 
-- Files are encrypted and uploaded in streaming chunks, so the browser never holds the whole file in memory at once. Uploads scale up to `FUSE_MAX_FILE_SIZE` regardless of file size.
-- Each chunk is sealed independently with AES-256-GCM, with its position and a final-chunk marker authenticated, so reordering or truncation of the stored data is detected on download.
-- Downloads decrypt chunk-by-chunk as the data streams in. The decrypted file is assembled in browser memory before saving, so very large downloads are bounded by the recipient's available RAM.
-- Share links created before chunked encryption continue to download and decrypt normally.
-
-### Link expiration and download controls
-
-- Set expiry after a number of days.
-- Set expiry on a specific date.
-- Set an optional maximum download count.
-- Expired or fully consumed fuses are removed automatically.
-
-### Access protection
-
-- Add an optional password per upload.
-- Password metadata is hashed on the server with Argon2id.
-- Optional first-download claim code blocks initial download unless the code is provided.
-- Claim codes are hashed with Argon2id.
-- Every upload returns a one-time owner revoke token that can instantly blow the fuse.
-- Revoke tokens are stored as HMAC-SHA-256 hashes using a server-side pepper.
-
-### Optional accounts
-
-- Accounts are optional and require no email, username, or other identifying information.
-- The account number is generated in your browser and is the only credential. It is shown once and is **never sent to the server** — the browser derives a separate login authenticator from it (PBKDF2 + HKDF), and only that authenticator is transmitted.
-- The server stores only one-way values of the authenticator (a peppered HMAC for lookup and an Argon2id hash for verification), so a database breach reveals neither the number nor a usable credential.
-- The dashboard lists the fuses you created and can blow any of them; expired fuses drop off automatically.
-- For fuses uploaded while logged in, the dashboard can also rebuild the full share link. Each fuse's key and owner token are sealed in a vault encrypted under a key derived from your account number that never leaves the browser, so the server stores only ciphertext it cannot read — even a compromised server cannot recover your keys.
-- Optional "Remember me on this device" keeps you signed in across restarts for a configurable number of days (`FUSE_ACCOUNT_REMEMBER_DAYS`). It stores your session and vault key in the browser's local storage, so only enable it on devices you trust; logging out or deleting the account clears it.
+- Accounts need no email, username, or other identifying information.
+- The account number is generated in your browser and is the only credential. It is shown once and never sent to the server. The browser derives a separate login authenticator from it and sends only that.
+- The dashboard lists the fuses you made and can blow any of them.
+- While you are logged in, each new fuse's key and owner token are sealed in a vault under a key derived from your account number. The server stores only ciphertext, so it cannot rebuild your links.
+- "Remember me" keeps you signed in on this device for a set number of days. Logging out or deleting the account clears it.
 - Deleting an account blows and removes all of its fuses and wipes the account.
-- There is no password reset or recovery, by design. Losing the number means losing dashboard access only — your existing share links and owner revoke tokens keep working on their own.
-- Login brute-force resistance comes from a large keyspace, the slow client-side key derivation, server-side Argon2id, per-IP limits, and a server-wide verification cap. Fuse uses no CAPTCHA, which would exclude people who cannot complete visual, audio, or cognitive challenges.
 
-### Configurable deployment
+There is no password reset, because there is no password and no personal detail to check. If you lose the account number, you lose the dashboard. Your existing share links and revoke tokens keep working.
 
-- Runtime settings are configured with environment variables.
+### Deployment
+
+- All runtime settings come from environment variables.
+- Optional HTTPS with your own certificate.
+- Can be mounted under a sub-path and run behind a reverse proxy.
 
 ## Installation
 
-### Install Node.js
+### Node.js
 
-Node.js v24 (Krypton) is the current LTS line as of April 2026.
-
-#### Linux
-
-Debian or Ubuntu (distribution repository):
-
-```bash
-sudo apt update
-sudo apt install -y nodejs npm
-```
-
-Debian or Ubuntu (NodeSource 24.x):
+Install Node.js 24 LTS or later. The download page at nodejs.org has installers for Windows, macOS and Linux. Distribution repositories on Linux usually have an older release, so use NodeSource or nvm if you want the current LTS:
 
 ```bash
 curl -fsSL https://deb.nodesource.com/setup_24.x | sudo -E bash -
 sudo apt install -y nodejs
 ```
 
-Fedora or RHEL (distribution repository):
+On Windows, `winget install --id OpenJS.NodeJS.LTS -e` installs the current LTS.
 
-```bash
-sudo dnf install -y nodejs npm
-```
-
-Fedora or RHEL (NodeSource 24.x):
-
-```bash
-curl -fsSL https://rpm.nodesource.com/setup_24.x | sudo bash -
-sudo dnf install -y nodejs
-```
-
-Arch Linux:
-
-```bash
-sudo pacman -S --needed nodejs npm
-```
-
-Any Linux distribution with nvm:
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/nvm-sh/nvm/v0.40.4/install.sh | bash
-source ~/.nvm/nvm.sh
-nvm install --lts
-nvm alias default 'lts/*'
-```
-
-#### Windows
-
-Install with winget:
-
-```powershell
-winget install --id OpenJS.NodeJS.LTS -e
-```
-
-Install with Chocolatey:
-
-```powershell
-choco install nodejs-lts -y
-```
-
-You can also download and run the official LTS MSI installer from nodejs.org.
-
-#### Verify installation
+Check the install with:
 
 ```bash
 node -v
-npm -v
-npx -v
-node -p "process.release.lts"
 ```
-
-Distribution repositories can lag behind the active LTS release. For the newest LTS on Linux, prefer NodeSource or nvm. Use one installation method per machine to avoid mixed PATH or package-manager conflicts.
 
 ### From source
 
-1. Clone this repository and move into the project directory.
+1. Clone the repository and move into the folder.
 
 ```bash
 git clone https://github.com/seedy60/fuse.git
 cd fuse
 ```
 
-2. Install dependencies.
+2. Install the dependencies.
 
 ```bash
 npm install
 ```
 
-3. Create your local environment file.
+3. Copy the example environment file.
 
 ```bash
 cp .env.example .env
 ```
 
-If you are using Windows PowerShell, use:
+On Windows PowerShell, use `Copy-Item .env.example .env`.
 
-```powershell
-Copy-Item .env.example .env
+4. Put a random value in `FUSE_TOKEN_PEPPER` and `FUSE_ACCOUNT_PEPPER`. Each one can be made with:
+
+```bash
+node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"
 ```
 
-4. Edit `.env` for your deployment. `FUSE_TOKEN_PEPPER` and `FUSE_ACCOUNT_PEPPER` are required; generate each one with `node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"`. The server refuses to start while either is empty or still the placeholder (set `FUSE_ALLOW_INSECURE_DEFAULTS=true` only for local development).
+Fuse refuses to start while either value is empty or still the placeholder. `FUSE_ALLOW_INSECURE_DEFAULTS=true` skips that check, and is for local development only.
+
 5. Start the server.
 
 ```bash
 npm start
 ```
 
-6. Open the site in your browser at `http://localhost:3000` unless you changed `FUSE_PORT`.
+6. Open `http://localhost:3000` in a browser, unless you changed `FUSE_PORT`.
 
 ## Configuration
 
-All runtime settings are read from `.env`.
-
-The following table lists each Fuse environment variable, its default value, and what it controls.
+All settings are read from `.env`.
 
 | Variable | Default | Description |
 | --- | --- | --- |
-| `FUSE_PORT` | `3000` | Port used by the Node.js server |
-| `FUSE_INSTANCE_NAME` | `Fuse` | Display name shown in the header, browser tab titles, and footer |
-| `FUSE_MAX_FILE_SIZE` | `524288000` | Maximum upload size in bytes (500 MB default). Uploads stream in encrypted chunks so they scale to this limit; downloads assemble the decrypted file in browser memory, so large downloads are bounded by recipient RAM |
-| `FUSE_BASE_URL` | `http://localhost:3000` | Base URL used to build share links |
-| `FUSE_BASE_PATH` | empty | Mount Fuse under a sub-path (e.g. `/fuse` to serve at `example.com/fuse`). Empty serves at the domain root. When set, include the sub-path in `FUSE_BASE_URL` too so share links are correct |
-| `FUSE_SSL_CERT` | empty | Path to TLS certificate file to enable HTTPS |
-| `FUSE_SSL_KEY` | empty | Path to TLS private key file to enable HTTPS |
-| `FUSE_HSTS` | on when a TLS cert/key are set | Send `Strict-Transport-Security`. Set it to `true` behind a TLS-terminating reverse proxy, and leave it off for plain-HTTP development |
-| `FUSE_TRUST_PROXY` | empty | Express trust proxy setting for deployments behind a reverse proxy, so credential limiters see the real client IP. Prefer a trusted address such as `loopback` or your proxy's IP/subnet, never `true`. Empty trusts only the direct socket. Anonymous abuse limits (uploads, account creation, chunk sessions) honour `X-Forwarded-For` only when the direct peer matches this setting; with a hop count they key on the socket address, so a spoofed header cannot reset them |
-| `FUSE_UPLOAD_DIR` | `./uploads` | Directory where encrypted upload blobs are stored |
-| `FUSE_UPLOAD_TIMEOUT_MINUTES` | `60` | Minutes allowed for a request body to finish uploading; set to `0` to disable this timeout |
-| `FUSE_UPLOAD_CHUNK_SIZE_BYTES` | `33554432` | Maximum encrypted bytes sent per chunked upload request |
-| `FUSE_CHUNK_UPLOAD_TTL_HOURS` | `24` | Hours before incomplete chunked uploads are cleaned up |
-| `FUSE_CLEANUP_INTERVAL` | `10` | Minutes between cleanup checks for expired/consumed fuses |
-| `FUSE_REQUIRE_CLAIM_CODE` | `true` | Enables claim code by default for new uploads |
-| `FUSE_TOKEN_PEPPER` | none (required) | Secret key used for HMAC hashing of owner revoke tokens. The server refuses to start while it is empty, shorter than 16 characters, or still the documented placeholder |
-| `FUSE_CLAIM_MAX_ATTEMPTS` | `5` | Number of bad claim code attempts allowed per address in the time window |
-| `FUSE_CLAIM_WINDOW_MINUTES` | `15` | Sliding window for claim attempt counting |
-| `FUSE_CLAIM_BLOCK_MINUTES` | `30` | Temporary block time after too many failed claim attempts |
-| `FUSE_ACCOUNT_PEPPER` | none (required) | Secret key used for HMAC lookup hashing of the account login authenticator. Same start-up requirements as `FUSE_TOKEN_PEPPER` |
-| `FUSE_SESSION_SECRET` | `change-me-to-a-long-random-secret` | Secret used to sign account session tokens; if empty, a random secret is generated at startup and sessions reset on restart |
-| `FUSE_ACCOUNT_NUMBER_DIGITS` | `20` | Number of digits in a generated account number (minimum 16) |
-| `FUSE_ACCOUNT_SESSION_TTL_MINUTES` | `30` | How long an account login session stays valid, in minutes |
-| `FUSE_ACCOUNT_REMEMBER_DAYS` | `30` | "Remember me" duration in days; `0` disables the option |
-| `FUSE_ACCOUNT_LOGIN_MAX_ATTEMPTS` | `10` | Failed account logins allowed per IP within the window before a temporary block |
-| `FUSE_ACCOUNT_LOGIN_WINDOW_MINUTES` | `15` | Sliding window for counting failed account logins |
-| `FUSE_ACCOUNT_LOGIN_BLOCK_MINUTES` | `30` | Temporary block time after too many failed account logins |
-| `FUSE_ACCOUNT_LOGIN_MAX_CONCURRENT` | `4` | Maximum concurrent account-number verifications server-wide; the IP-independent brute-force ceiling |
-| `FUSE_ACCOUNT_LOGIN_MAX_QUEUE` | `20` | Verifications allowed to queue behind the concurrency cap before excess requests receive HTTP 503 |
-| `FUSE_PASSWORD_MAX_ATTEMPTS` | `5` | Failed password attempts on a share link allowed per address per window before a temporary block. Verification work is additionally capped server-wide by the Argon2 concurrency pool, so rotating addresses cannot raise the total guess rate |
-| `FUSE_MAX_TOTAL_STORAGE_BYTES` | `10737418240` | Total bytes of stored uploads plus in-progress chunked uploads; `0` disables the ceiling |
-| `FUSE_UPLOAD_MAX_REQUESTS` | `30` | Single-shot uploads and chunked-upload session starts allowed per IP per window (individual chunks are not counted) |
-| `FUSE_UPLOAD_WINDOW_MINUTES` | `15` | Window for the upload request limit |
-| `FUSE_MAX_ACTIVE_CHUNK_SESSIONS` | `128` | Maximum in-progress chunked uploads server-wide |
-| `FUSE_MAX_CHUNK_SESSIONS_PER_IP` | `8` | Maximum in-progress chunked uploads per source address |
-| `FUSE_ACCOUNT_CREATE_MAX_ATTEMPTS` | `5` | Account creations allowed per IP per window |
-| `FUSE_ACCOUNT_CREATE_WINDOW_MINUTES` | `60` | Window for the account-creation limit |
-| `FUSE_ALLOW_INSECURE_DEFAULTS` | `false` | Local development only: accept empty or placeholder peppers instead of refusing to start |
+| `FUSE_PORT` | `3000` | Port for the Node.js server |
+| `FUSE_INSTANCE_NAME` | `Fuse` | Name shown in the header, page titles and footer |
+| `FUSE_KEM` | `ml-kem-768` | ML-KEM set for new uploads: `ml-kem-768` or `ml-kem-1024`. Browsers without WebCrypto ML-KEM use a plain AES-256 key instead |
+| `FUSE_KEM_REQUIRED` | `false` | `true` blocks an upload from a browser without WebCrypto ML-KEM, instead of using AES-256-GCM alone. The form shows the reason |
+| `FUSE_MAX_FILE_SIZE` | `524288000` | Largest upload in bytes (500 MB). Uploads stream in chunks, so they scale to this limit |
+| `FUSE_BASE_URL` | `http://localhost:3000` | Base URL used in share links |
+| `FUSE_BASE_PATH` | empty | Serve Fuse under a sub-path, for example `/fuse`. Empty serves at the domain root. Include the sub-path in `FUSE_BASE_URL` too |
+| `FUSE_SSL_CERT` | empty | Path to a TLS certificate to enable HTTPS |
+| `FUSE_SSL_KEY` | empty | Path to the TLS private key |
+| `FUSE_HSTS` | on when a TLS certificate and key are set | Send `Strict-Transport-Security`. Set it to `true` behind a TLS-terminating proxy, and leave it off for plain HTTP development |
+| `FUSE_TRUST_PROXY` | empty | Express trust proxy setting, so the limiters see the real client address. Use a trusted address or subnet such as `loopback`, never `true`. Empty trusts only the direct socket |
+| `FUSE_UPLOAD_DIR` | `./uploads` | Folder for encrypted uploads |
+| `FUSE_UPLOAD_TIMEOUT_MINUTES` | `60` | Minutes allowed for a request body to finish. `0` disables the timer |
+| `FUSE_UPLOAD_CHUNK_SIZE_BYTES` | `33554432` | Largest encrypted chunk per upload request |
+| `FUSE_CHUNK_UPLOAD_TTL_HOURS` | `24` | Hours before an unfinished chunked upload is removed |
+| `FUSE_CHUNK_IDLE_MINUTES` | `30` | Minutes without a chunk before an unfinished upload is dropped and its slot freed. `0` disables the check |
+| `FUSE_CLEANUP_INTERVAL` | `10` | Minutes between cleanup passes for expired and finished fuses |
+| `FUSE_REQUIRE_CLAIM_CODE` | `true` | Tick the claim code box by default for new uploads |
+| `FUSE_TOKEN_PEPPER` | required | Secret for the HMAC hashes of owner revoke tokens. At least 16 characters, and not the placeholder |
+| `FUSE_CLAIM_MAX_ATTEMPTS` | `5` | Wrong claim codes allowed per address in the window |
+| `FUSE_CLAIM_WINDOW_MINUTES` | `15` | Window for counting wrong claim codes |
+| `FUSE_CLAIM_BLOCK_MINUTES` | `30` | Block time after too many wrong claim codes |
+| `FUSE_ACCOUNT_PEPPER` | required | Secret for the HMAC lookup hashes of account authenticators |
+| `FUSE_SESSION_SECRET` | random at start | Secret that signs account sessions. If empty, a random one is made at start and sessions end on restart |
+| `FUSE_ACCOUNT_NUMBER_DIGITS` | `20` | Digits in a generated account number, minimum 16 |
+| `FUSE_ACCOUNT_SESSION_TTL_MINUTES` | `30` | Lifetime of a login session |
+| `FUSE_ACCOUNT_REMEMBER_DAYS` | `30` | Days a "remember me" session lasts. `0` hides the option |
+| `FUSE_ACCOUNT_LOGIN_MAX_ATTEMPTS` | `10` | Wrong logins allowed per address in the window |
+| `FUSE_ACCOUNT_LOGIN_WINDOW_MINUTES` | `15` | Window for counting wrong logins |
+| `FUSE_ACCOUNT_LOGIN_BLOCK_MINUTES` | `30` | Block time after too many wrong logins |
+| `FUSE_ACCOUNT_LOGIN_MAX_CONCURRENT` | `4` | Account number checks that may run at once, across the whole server |
+| `FUSE_ACCOUNT_LOGIN_MAX_QUEUE` | `20` | Checks that may wait behind the cap before the server answers 503 |
+| `FUSE_PASSWORD_MAX_ATTEMPTS` | `5` | Wrong share passwords allowed per address in the window |
+| `FUSE_PASSWORD_FUSE_MAX_ATTEMPTS` | `0` | Wrong share passwords allowed for one fuse across all addresses. Off by default: anyone who holds the link could send them and lock the real recipient out. Set it above 0 for a weak password on a widely shared link |
+| `FUSE_PASSWORD_FUSE_WINDOW_MINUTES` | `60` | Window for counting wrong passwords for one fuse |
+| `FUSE_PASSWORD_FUSE_BLOCK_MINUTES` | `60` | Block time for a fuse's password gate after too many wrong passwords |
+| `FUSE_MAX_TOTAL_STORAGE_BYTES` | `10737418240` | Bytes of stored uploads plus bytes actually received by chunked uploads in progress. `0` removes the ceiling |
+| `FUSE_UPLOAD_MAX_REQUESTS` | `30` | Uploads and chunked upload starts allowed per address in the window |
+| `FUSE_UPLOAD_CHUNK_MAX_REQUESTS` | `300` | Chunk requests allowed per address in the window. The default grows to twice the largest chunk count of one upload when that is bigger |
+| `FUSE_UPLOAD_WINDOW_MINUTES` | `15` | Window for the upload limits |
+| `FUSE_MAX_ACTIVE_CHUNK_SESSIONS` | `128` | Chunked uploads in progress at once, across the server |
+| `FUSE_MAX_CHUNK_SESSIONS_PER_IP` | `8` | Chunked uploads in progress per address |
+| `FUSE_ACCOUNT_CREATE_MAX_ATTEMPTS` | `5` | Account creations allowed per address in the window |
+| `FUSE_ACCOUNT_CREATE_WINDOW_MINUTES` | `60` | Window for the account creation limit |
+| `FUSE_ALLOW_INSECURE_DEFAULTS` | `false` | Local development only. Accepts empty or placeholder peppers instead of refusing to start |
 
-`FUSE_BASE_URL` is normalized by the server before links are generated. This removes escaped slash or backslash formatting artifacts and trailing slashes.
+Fuse cleans up `FUSE_BASE_URL` before it builds links, so escaped slashes and trailing slashes do not end up in a share link.
 
-To serve Fuse under a sub-path (for example `example.com/fuse`, or `sub.example.com/fuse`), set `FUSE_BASE_PATH=/fuse` and include the sub-path in `FUSE_BASE_URL` (e.g. `https://example.com/fuse`). Fuse injects a path-only `<base>` element into each page, so the same setting works on any host or subdomain, and it accepts the prefix whether your reverse proxy forwards it (`proxy_pass http://localhost:3000;`) or strips it.
+To serve Fuse under a sub-path such as `example.com/fuse`, set `FUSE_BASE_PATH=/fuse` and put the same sub-path in `FUSE_BASE_URL`. The pages get a path-only `<base>` element, so this works whether your proxy forwards the prefix or strips it.
 
 ## Usage
 
 ### Upload a file
 
-1. Open Fuse in your browser.
-2. Select a file (or drag and drop one into the upload area).
-3. Choose fuse options:
-   - Expiry mode (none, days, or specific date)
-   - Optional download limit
-   - Optional password
-	- Optional first-download claim code requirement
-4. Start the upload.
-5. Save the owner revoke token.
-6. Share URL, decryption key, claim code, and password separately.
+1. Open Fuse.
+2. Choose a file, or drag one onto the page.
+3. Pick the fuse options: expiry, download limit, password and claim code.
+4. Press Encrypt & Upload.
+5. Save the owner revoke token, if you want a way to blow the fuse early.
+6. Send the share link. Send the claim code or password separately.
+
+The share screen shows which encryption the file got, and the full link with the key on the end.
 
 ### Download a file
 
-1. Open the share link in a browser.
-2. If required, enter the first-download claim code.
-3. If prompted, enter the password provided by the sender.
-4. Start the download.
-5. The browser downloads encrypted data, decrypts it locally using the URL fragment key, and saves the original file.
+1. Open the share link.
+2. Enter the claim code if the sender set one.
+3. Enter the password if the file has one.
+4. Press Download.
 
-### Use an account (optional)
+The browser fetches the encrypted bytes, decrypts them, and saves the file with its original name. Large downloads use the File System Access API where the browser has it, which writes straight to disk.
+
+### Accounts
 
 The account area is at `/account`.
 
-1. Choose "Create a new account". Fuse generates a 20-digit account number in your browser (a brief key derivation runs, so it may take a second).
-2. Save the number — copy it, download the recovery sheet, or print it — then re-enter it to confirm. This is the only way back into the account and cannot be recovered.
-3. While you are logged in, uploads made in the same browser tab are linked to your account, and their keys are sealed in your vault so the dashboard can rebuild the full share link later.
-4. On the dashboard, review your fuses, use "Copy link" to grab a share link again, or blow any of them. Expired fuses are removed automatically.
-5. To return later, enter your account number on the same page to log in.
-6. "Delete my account" permanently wipes the account and blows all of its fuses; you must re-enter your account number to confirm.
+1. Choose "Create a new account". Fuse makes a 20-digit account number in your browser. A short key derivation runs, so this can take a second.
+2. Save the number with the copy button, the recovery sheet, or a printer, then type it in again to confirm. There is no other way back into the account.
+3. Uploads you make in that tab are linked to the account, and their keys go into your vault.
+4. The dashboard lists your fuses. "Copy link" rebuilds a full share link, and Blow removes a fuse for good.
+5. Enter the account number on the same page to log in later.
+6. "Delete my account" wipes the account and blows all of its fuses. You have to type the account number to confirm.
 
-### Emergency revoke from browser
+### Blow a fuse from anywhere
 
-If you need to immediately disable a shared fuse:
+1. Open the revoke URL, which is on the share screen.
+2. Paste the owner revoke token if it is not already in the link.
+3. Press Blow fuse now.
 
-1. Open the emergency revoke URL in any browser.
-2. If needed, paste the owner revoke token.
-3. Click Blow fuse now.
-
-The revoke page route is:
-
-`/revoke/:id`
-
-Fuse also provides a full emergency revoke URL in the share result screen, including the token in the URL fragment so it is not sent to the server in HTTP requests.
+The route is `/revoke/:id`, and the token travels in the fragment.
 
 ## Accessibility
 
-- The page includes a skip link to jump directly to main content.
-- Error feedback is announced through alert regions for form and download errors.
-- Status updates are announced with live regions during key actions such as encrypting, uploading, download progress, decryption, and copy-to-clipboard feedback.
-- Focus is moved intentionally after major view changes:
-	- After upload completes, focus moves to the "Share link ready" heading.
-	- After choosing "Share another file", focus moves back to the upload heading.
-	- On password-protected downloads, focus moves to the password field.
-	- On downloads without a password, focus moves to the download button.
-- Keyboard interaction uses standard browser behavior for all controls, and pressing Enter in the download password field starts the download.
+Fuse works with a keyboard and a screen reader without special settings.
 
-## HTTPS Notes
+- A skip link jumps to the main content.
+- Form and download errors go to an alert region.
+- Progress for encrypting, uploading, downloading, decrypting and copying goes to live regions.
+- Focus moves with the view. After an upload it lands on the "Share link ready" heading, on a password prompt it lands in the password field, and on a download without a password it lands on the Download button.
+- Enter in the download password field starts the download.
+- Login uses no CAPTCHA, so nobody is shut out by a visual, audio or cognitive challenge.
 
-1. Provide both `FUSE_SSL_CERT` and `FUSE_SSL_KEY` in `.env`.
-2. Set `FUSE_BASE_URL` to an `https://` URL that matches how users access Fuse.
-3. Restart the server after configuration changes.
+## HTTPS
 
-Example:
+1. Set both `FUSE_SSL_CERT` and `FUSE_SSL_KEY`.
+2. Set `FUSE_BASE_URL` to the `https://` address people use.
+3. Restart the server.
 
 ```dotenv
 FUSE_SSL_CERT=./certs/server.crt
@@ -295,19 +232,18 @@ FUSE_SSL_KEY=./certs/server.key
 FUSE_BASE_URL=https://files.example.com
 ```
 
-If either TLS variable is missing, Fuse starts in HTTP mode.
+With one of the two missing, Fuse serves plain HTTP. Behind a proxy that terminates TLS, set `FUSE_HSTS=true` so Fuse still sends the header. Do that only when every path to the site is HTTPS.
 
-When a reverse proxy terminates TLS, set `FUSE_HSTS=true` so Fuse still sends `Strict-Transport-Security`; only do this once every path to the site is HTTPS.
+## Development
 
-## Development Commands
-
-The following table lists the available npm scripts for this project.
-
-| Command | Purpose |
+| Command | What it does |
 | --- | --- |
-| `npm start` | Run the server normally (`node server.js`) |
-| `npm run dev` | Run the server in watch mode (`node --watch server.js`) |
+| `npm start` | Run the server |
+| `npm run dev` | Run the server and restart on file changes |
+| `npm test` | Run the regression tests |
 
-## License
+The tests start the real server in a temporary folder with its own database and upload folder, on a free port. They check the upload accounting, the claim code migration, the Argon2 shedding, the chunk limit, and ML-KEM encryption for both parameter sets.
+
+## Licence
 
 MIT
