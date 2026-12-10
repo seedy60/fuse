@@ -248,9 +248,10 @@ test("one chunked session completes once, however many calls race", async () => 
 
 test("an empty declaration does not reserve the storage budget", async () => {
   await withServer(async ({ base }) => {
-    // Two sessions that declare the entire budget and send nothing.
-    assert.equal((await startSession(base, STORAGE_BUDGET)).status, 200);
-    assert.equal((await startSession(base, STORAGE_BUDGET)).status, 200);
+    // Two sessions that declare the largest file and send nothing. A declaration
+    // costs nothing, so the second must still start.
+    assert.equal((await startSession(base, MAX_FILE_SIZE)).status, 200);
+    assert.equal((await startSession(base, MAX_FILE_SIZE)).status, 200);
 
     // The whole budget is still available to a real upload.
     const real = await uploadFile(base, 1900000, { claimRequired: "false" });
@@ -764,10 +765,24 @@ test("a parallel burst of wrong passwords stops at the per-address limit", async
   }, { FUSE_PASSWORD_MAX_ATTEMPTS: "3" });
 });
 
-// Regression check for security-audit6.md: while a chunked upload is joined, the
-// chunk files and the joined file are both on disk, so the budget must hold room
-// for two copies until the chunks are gone.
-test("a chunked completion reserves room for the chunks and the joined file", async () => {
+// A chunked upload peaks at twice its size when its chunks and the joined file
+// are both on disk. When that peak cannot fit, the start is refused, so the
+// client does not send gigabytes that completion would refuse.
+test("a chunked upload that cannot fit twice is refused at start", async () => {
+  await withServer(async ({ base }) => {
+    // 950 000 needs 1 900 000 at the peak, over the 1 500 000 budget.
+    const tooBig = await startSession(base, 950000);
+    assert.equal(tooBig.status, 507, JSON.stringify(tooBig.body));
+
+    // 700 000 needs 1 400 000, which fits.
+    const fits = await startSession(base, 700000);
+    assert.equal(fits.status, 200, JSON.stringify(fits.body));
+  }, { FUSE_MAX_TOTAL_STORAGE_BYTES: "1500000" });
+});
+
+// Regression check for security-audit6.md: a join refused at completion must drop
+// the chunks at once, not leave them holding the budget until the idle prune.
+test("a refused join frees its chunks", async () => {
   await withServer(async ({ base, workDir }) => {
     const totalSize = 950000;
     const totalChunks = 2;
@@ -778,23 +793,28 @@ test("a chunked completion reserves room for the chunks and the joined file", as
     assert.equal((await sendChunk(base, uploadId, 0, totalChunks, totalSize, half)).status, 200);
     assert.equal((await sendChunk(base, uploadId, 1, totalChunks, totalSize, totalSize - half)).status, 200);
 
-    // Joining needs 1 900 000 bytes on disk at the peak, over the 1 500 000 budget.
+    // Another upload takes the room the join needs: 950 000 + 900 000 of 2 000 000.
+    const filler = await uploadFile(base, 900000, { claimRequired: "false" });
+    assert.equal(filler.status, 200, JSON.stringify(filler.body));
+
     const completed = await completeSession(base, uploadId, totalChunks, totalSize);
-    assert.equal(completed.status, 507, "the joined copy must fit beside the chunks: " + JSON.stringify(completed.body));
+    assert.equal(completed.status, 507, "the join must be refused: " + JSON.stringify(completed.body));
 
-    const stored = fs.readdirSync(path.join(workDir, "uploads")).filter((name) => !name.startsWith("."));
-    assert.equal(stored.length, 0, "a refused completion must store nothing: " + JSON.stringify(stored));
+    // The chunks are gone at once, so they no longer count.
+    const chunkDir = path.join(workDir, "uploads", ".chunks");
+    assert.equal(fs.readdirSync(chunkDir).length, 0, "the refused join must remove the chunk folder");
 
-    // The chunks are still there, so their bytes must still count.
-    const next = await startSession(base, 600000);
-    assert.equal(next.status, 507, "the waiting chunks must still count: " + JSON.stringify(next.body));
-  }, { FUSE_MAX_TOTAL_STORAGE_BYTES: "1500000" });
+    // 900 000 is stored, so a 550 000 upload needs 1 100 000 more and just fits.
+    const next = await startSession(base, 550000);
+    assert.equal(next.status, 200, "the freed chunks must return to the budget: " + JSON.stringify(next.body));
+  });
 });
 
 // Regression check for security-audit6.md: a logout in one tab must clear the
-// fuse list and its secrets in the other tabs at once, even with no network.
-test("a logout signal reaches the other open tabs", () => {
-  const { createSessionSignal, SIGNAL_KEY, SESSION_KEY } = require("../public/session-signal.js");
+// fuse list and its secrets in the other tabs, and say which session ended so a
+// tab with another session of the same account keeps it.
+test("a logout signal carries the session that ended", () => {
+  const { createSessionSignal, SIGNAL_KEY, SESSION_KEY, fingerprint } = require("../public/session-signal.js");
 
   const writes = [];
   const tabAStore = {
@@ -806,29 +826,34 @@ test("a logout signal reaches the other open tabs", () => {
   };
 
   const tabA = createSessionSignal(tabAStore, tabBWindow);
-  let cleared = 0;
-  createSessionSignal(tabAStore, tabBWindow).watch(function () { cleared += 1; });
+  const ended = [];
+  createSessionSignal(tabAStore, tabBWindow).watch(function (value) { ended.push(value); });
 
-  // Tab A logs out: it writes the shared signal and drops the session entry.
-  tabA.send();
+  // Tab A logs out: it writes the fingerprint of its token.
+  tabA.send("token-one");
   assert.equal(writes.length, 1);
   assert.equal(writes[0][0], SIGNAL_KEY);
+  assert.ok(writes[0][1].startsWith(fingerprint("token-one") + "."));
+  assert.notEqual(fingerprint("token-one"), fingerprint("token-two"), "two sessions must not look alike");
 
-  // Tab B hears both storage events and clears the dashboard each time it is told.
+  // Tab B learns which session ended, then hears a bare removal with no identity.
   listeners.forEach((fn) => fn({ key: SIGNAL_KEY, newValue: writes[0][1] }));
-  assert.equal(cleared, 1, "the signal must clear the other tab");
+  assert.deepEqual(ended, [fingerprint("token-one")]);
   listeners.forEach((fn) => fn({ key: SESSION_KEY, newValue: null }));
-  assert.equal(cleared, 2, "a removed shared session must clear the other tab");
+  assert.deepEqual(ended, [fingerprint("token-one"), null]);
 
   // Unrelated storage writes leave the other tab alone.
   listeners.forEach((fn) => fn({ key: "fuseTheme", newValue: "dark" }));
-  assert.equal(cleared, 2);
+  assert.equal(ended.length, 2);
 
-  // A blocked store must not throw, and watch() must accept a bare target.
+  // A blocked store must not throw, an empty token sends nothing, and watch()
+  // must accept a bare target.
   const blocked = createSessionSignal({ setItem() { throw new Error("quota"); } }, null);
-  blocked.send();
-  blocked.watch(function () { cleared += 1; });
-  assert.equal(cleared, 2);
+  blocked.send("token-one");
+  blocked.send("");
+  assert.equal(writes.length, 1, "a tab with no token writes no signal");
+  blocked.watch(function () { ended.push("unexpected"); });
+  assert.equal(ended.length, 2);
 });
 
 // The budget counts rows, not disk use, so a row whose file is gone still holds
@@ -881,6 +906,50 @@ test("the storage report drops the rows whose file is gone", () => {
     check.close();
     assert.deepEqual(ids, ["keep1"], "only the row with a missing file may go");
     assert.ok(fs.existsSync(keepPath), "the stored file must stay");
+  } finally {
+    fs.rmSync(workDir, { recursive: true, force: true });
+  }
+});
+
+// Deleting every share link is irreversible, so the report refuses when no file
+// is left on disk and asks for --force.
+test("the storage report refuses to delete every row without --force", () => {
+  const workDir = fs.mkdtempSync(path.join(os.tmpdir(), "fuse-report-force-"));
+  try {
+    fs.copyFileSync(path.join(ROOT, "db.js"), path.join(workDir, "db.js"));
+    fs.mkdirSync(path.join(workDir, "tools"));
+    fs.copyFileSync(
+      path.join(ROOT, "tools", "storage-report.js"),
+      path.join(workDir, "tools", "storage-report.js"),
+    );
+    fs.mkdirSync(path.join(workDir, "uploads"));
+
+    const env = { ...process.env, NODE_PATH: path.join(ROOT, "node_modules") };
+    const schema = spawnSync(process.execPath, ["db.js"], { cwd: workDir, env, encoding: "utf8" });
+    assert.equal(schema.status, 0, schema.stderr);
+
+    const Database = require("better-sqlite3");
+    const seed = new Database(path.join(workDir, "fuse.db"));
+    const insert = seed.prepare("INSERT INTO fuses (id, original_name, file_path, size) VALUES (?, ?, ?, ?)");
+    insert.run("gone1", "a.bin", path.join(workDir, "uploads", "gone1"), 10);
+    insert.run("gone2", "b.bin", path.join(workDir, "uploads", "gone2"), 20);
+    seed.close();
+
+    const refused = spawnSync(process.execPath, ["tools/storage-report.js", "--apply"], { cwd: workDir, env, encoding: "utf8" });
+    assert.equal(refused.status, 1);
+    assert.match(refused.stderr, /Refusing to delete every row/);
+
+    let check = new Database(path.join(workDir, "fuse.db"));
+    assert.equal(check.prepare("SELECT COUNT(*) AS n FROM fuses").get().n, 2, "nothing may be deleted without --force");
+    check.close();
+
+    const forced = spawnSync(process.execPath, ["tools/storage-report.js", "--apply", "--force"], { cwd: workDir, env, encoding: "utf8" });
+    assert.equal(forced.status, 0, forced.stderr);
+    assert.match(forced.stdout, /Deleted 2 rows/);
+
+    check = new Database(path.join(workDir, "fuse.db"));
+    assert.equal(check.prepare("SELECT COUNT(*) AS n FROM fuses").get().n, 0);
+    check.close();
   } finally {
     fs.rmSync(workDir, { recursive: true, force: true });
   }

@@ -52,7 +52,8 @@
   let rememberDays = 30;
   // The session can end in another tab (a logout there, or a token the server
   // refuses). This signal clears this tab at once, even offline, because the list
-  // items hold a share key and an owner token in their button closures.
+  // items hold a share key and an owner token in their button closures. It fires
+  // only for the token this tab holds.
   const sessionSignal = window.FuseSessionSignal
     ? window.FuseSessionSignal.createSessionSignal(localStorage, window)
     : null;
@@ -144,13 +145,15 @@
 
   // Ends the session in this tab: forgets the token and the vault key, empties the
   // list (its secrets go with the nodes) and shows the gate. With `broadcast`, the
-  // other tabs do the same at once, with no network round trip.
+  // other tabs that hold the same token do the same at once, with no network round
+  // trip. A number that is created but not saved yet stays in `pendingNumber`.
   function endSession(message, broadcast) {
+    const session = loadSession();
+    const token = session ? session.token : "";
     sessionEpoch += 1;
-    pendingNumber = "";
     clearSession();
     showGate(message);
-    if (broadcast && sessionSignal) sessionSignal.send();
+    if (broadcast && sessionSignal) sessionSignal.send(token);
   }
 
   function authHeaders() {
@@ -589,9 +592,20 @@
   // --- Init ---
 
   if (sessionSignal) {
-    sessionSignal.watch(function () {
-      // Already on the gate with no session: there is nothing to clear.
-      if (!loadSession() && !gateView.hidden) return;
+    sessionSignal.watch(function (endedFingerprint) {
+      // A new account number that is not saved yet must survive: it is the only
+      // way into the account, and another tab cannot take it away.
+      if (!createdView.hidden) return;
+
+      const session = loadSession();
+      if (session) {
+        // This tab keeps its own session unless the ended one is the same token.
+        if (!endedFingerprint) return;
+        if (sessionSignal.fingerprint(session.token) !== endedFingerprint) return;
+      } else if (!gateView.hidden && dashboardView.hidden) {
+        // Already on the gate with no session: there is nothing to clear.
+        return;
+      }
       endSession("Your session ended in another tab. Please log in again.", false);
     });
   }

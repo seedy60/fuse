@@ -503,7 +503,7 @@ function currentStorageUsage(excludeUploadId) {
   return db.getLiveSize.get().total + reserved + reservedUploadBytes;
 }
 
-function assertStorageBudget(incomingBytes, excludeUploadId) {
+function assertStorageBudget(incomingBytes, excludeUploadId, publicMessage) {
   if (MAX_TOTAL_STORAGE_BYTES <= 0) return;
   const used = currentStorageUsage(excludeUploadId);
   if (used + incomingBytes > MAX_TOTAL_STORAGE_BYTES) {
@@ -513,7 +513,7 @@ function assertStorageBudget(incomingBytes, excludeUploadId) {
       `Upload refused: storage budget full (${formatBytes(used)} in use, ` +
         `${formatBytes(incomingBytes)} incoming, ${formatBytes(MAX_TOTAL_STORAGE_BYTES)} budget).`,
     );
-    throw httpError(507, "The server's storage budget is full. Please try again later.");
+    throw httpError(507, publicMessage || "The server's storage budget is full. Please try again later.");
   }
 }
 
@@ -1123,7 +1123,14 @@ app.post("/api/upload/start", limitUploadStart, (req, res) => {
   try {
     const totalSize = parseUploadInteger(req.body.totalSize);
     validateEncryptedUploadSize(totalSize);
-    assertStorageBudget(totalSize);
+    // A chunked upload peaks at twice its size, because the chunks and the joined
+    // file sit on disk together. A declaration that cannot fit twice is refused
+    // here, before the client sends gigabytes that completion would refuse.
+    assertStorageBudget(
+      totalSize * 2,
+      undefined,
+      "The server's storage budget is too small for this upload. It needs room for the chunks and the joined file at the same time.",
+    );
 
     const uploadId = nanoid(24);
     const uploadDir = getChunkUploadDir(uploadId);
@@ -1274,7 +1281,21 @@ app.post("/api/upload/complete", limitUploadComplete, async (req, res) => {
     // session directory and answer 404. The reservation covers two copies: the
     // chunks stay on disk while the joined file is written, and the chunks are
     // deleted only after the row is in, so the peak is 2 x totalSize.
-    releaseStorage = reserveStorageBudget(totalSize * 2, uploadId);
+    try {
+      releaseStorage = reserveStorageBudget(totalSize * 2, uploadId);
+    } catch (err) {
+      // The join cannot start while this much is stored, and nothing has been
+      // claimed yet. Drop the chunks now instead of holding the budget until the
+      // idle prune, which cannot make this upload fit. The accounting goes first,
+      // so a file that cannot be deleted still stops counting.
+      releaseChunkSession(uploadId);
+      try {
+        removeChunkUploadDir(uploadDir);
+      } catch (cleanupError) {
+        console.warn(`Could not remove the chunks of ${uploadId}: ${cleanupError.message}`);
+      }
+      throw err;
+    }
     try {
       fs.renameSync(uploadDir, claimDir);
     } catch (err) {
