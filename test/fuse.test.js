@@ -830,3 +830,58 @@ test("a logout signal reaches the other open tabs", () => {
   blocked.watch(function () { cleared += 1; });
   assert.equal(cleared, 2);
 });
+
+// The budget counts rows, not disk use, so a row whose file is gone still holds
+// its size. The report must show it, and --apply must drop it without touching
+// the fuses whose files are still there.
+test("the storage report drops the rows whose file is gone", () => {
+  const workDir = fs.mkdtempSync(path.join(os.tmpdir(), "fuse-report-"));
+  try {
+    fs.copyFileSync(path.join(ROOT, "db.js"), path.join(workDir, "db.js"));
+    fs.mkdirSync(path.join(workDir, "tools"));
+    fs.copyFileSync(
+      path.join(ROOT, "tools", "storage-report.js"),
+      path.join(workDir, "tools", "storage-report.js"),
+    );
+    fs.mkdirSync(path.join(workDir, "uploads"));
+
+    const env = {
+      ...process.env,
+      NODE_PATH: path.join(ROOT, "node_modules"),
+      FUSE_MAX_TOTAL_STORAGE_BYTES: "1000",
+    };
+    const schema = spawnSync(process.execPath, ["db.js"], { cwd: workDir, env, encoding: "utf8" });
+    assert.equal(schema.status, 0, schema.stderr);
+
+    const keepPath = path.join(workDir, "uploads", "keep1");
+    fs.writeFileSync(keepPath, Buffer.alloc(10));
+    const Database = require("better-sqlite3");
+    const seed = new Database(path.join(workDir, "fuse.db"));
+    const insert = seed.prepare("INSERT INTO fuses (id, original_name, file_path, size) VALUES (?, ?, ?, ?)");
+    insert.run("keep1", "keep.bin", keepPath, 10);
+    insert.run("gone1", "gone.bin", path.join(workDir, "uploads", "gone1"), 900);
+    seed.close();
+
+    const report = spawnSync(process.execPath, ["tools/storage-report.js"], { cwd: workDir, env, encoding: "utf8" });
+    assert.equal(report.status, 0, report.stderr);
+    assert.match(report.stdout, /stored rows: 2/);
+    assert.match(report.stdout, /rows whose file is gone: 1 \(900 B counted\)/);
+
+    // The report alone must change nothing.
+    let check = new Database(path.join(workDir, "fuse.db"));
+    assert.equal(check.prepare("SELECT COUNT(*) AS n FROM fuses").get().n, 2);
+    check.close();
+
+    const applied = spawnSync(process.execPath, ["tools/storage-report.js", "--apply"], { cwd: workDir, env, encoding: "utf8" });
+    assert.equal(applied.status, 0, applied.stderr);
+    assert.match(applied.stdout, /Deleted 1 rows and freed 900 B/);
+
+    check = new Database(path.join(workDir, "fuse.db"));
+    const ids = check.prepare("SELECT id FROM fuses ORDER BY id").all().map((row) => row.id);
+    check.close();
+    assert.deepEqual(ids, ["keep1"], "only the row with a missing file may go");
+    assert.ok(fs.existsSync(keepPath), "the stored file must stay");
+  } finally {
+    fs.rmSync(workDir, { recursive: true, force: true });
+  }
+});
