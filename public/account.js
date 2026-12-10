@@ -50,6 +50,15 @@
   // How many digits to generate; refreshed from /api/config (server-advertised).
   let accountNumberDigits = 20;
   let rememberDays = 30;
+  // The session can end in another tab (a logout there, or a token the server
+  // refuses). This signal clears this tab at once, even offline, because the list
+  // items hold a share key and an owner token in their button closures.
+  const sessionSignal = window.FuseSessionSignal
+    ? window.FuseSessionSignal.createSessionSignal(localStorage, window)
+    : null;
+  // Bumped whenever a session ends, so a list request that was already in flight
+  // cannot refill the dashboard after the gate is shown.
+  let sessionEpoch = 0;
 
   // --- Helpers ---
 
@@ -131,6 +140,17 @@
   function clearSession() {
     sessionStorage.removeItem(SESSION_KEY);
     localStorage.removeItem(SESSION_KEY);
+  }
+
+  // Ends the session in this tab: forgets the token and the vault key, empties the
+  // list (its secrets go with the nodes) and shows the gate. With `broadcast`, the
+  // other tabs do the same at once, with no network round trip.
+  function endSession(message, broadcast) {
+    sessionEpoch += 1;
+    pendingNumber = "";
+    clearSession();
+    showGate(message);
+    if (broadcast && sessionSignal) sessionSignal.send();
   }
 
   function authHeaders() {
@@ -337,13 +357,16 @@
 
   async function loadFuses() {
     clearDashboard();
+    // A session that ends while this request is in flight must not refill the
+    // dashboard, so a reply from an older session is dropped.
+    const epoch = sessionEpoch;
     announce(dashboardStatus, "Loading your fuses.");
     let data;
     try {
       const resp = await fetch("api/account/fuses", { headers: authHeaders() });
+      if (epoch !== sessionEpoch) return false;
       if (resp.status === 401) {
-        clearSession();
-        showGate("Your session expired. Please log in again.");
+        endSession("Your session expired. Please log in again.", true);
         return false;
       }
       data = await resp.json().catch(function () { return {}; });
@@ -361,6 +384,7 @@
     // Decrypt any stored vault entries locally so we can rebuild full share
     // links. The key never left the browser, so only this session can read them.
     const vaultKey = await getVaultKey();
+    if (epoch !== sessionEpoch) return false;
     if (vaultKey) {
       for (const fuse of fuses) {
         if (!fuse.vaultBlob) continue;
@@ -478,8 +502,7 @@
         headers: authHeaders(),
       });
       if (resp.status === 401) {
-        clearSession();
-        showGate("Your session expired. Please log in again.");
+        endSession("Your session expired. Please log in again.", true);
         return;
       }
       if (!resp.ok) {
@@ -497,12 +520,12 @@
   refreshBtn.addEventListener("click", function () { loadFuses(); });
 
   logoutBtn.addEventListener("click", function () {
-    // Clear the browser copy first, so a slow or offline network cannot leave the
-    // user logged in. Then ask the server to refuse this token; a failed call only
-    // leaves a copied token valid until it expires.
+    // Clear this tab first, so a slow or offline network cannot leave the user
+    // logged in, and clear the other open tabs at once. Then ask the server to
+    // refuse this token; a failed call only leaves a copied token valid until it
+    // expires.
     const headers = authHeaders();
-    clearSession();
-    showGate("You are logged out.");
+    endSession("You are logged out.", true);
     fetch("api/account/logout", { method: "POST", headers: headers }).catch(function () {
       // The local session is already gone.
     });
@@ -549,15 +572,13 @@
       });
       const data = await resp.json().catch(function () { return {}; });
       if (resp.status === 401) {
-        clearSession();
-        showGate("Your session expired. Please log in again.");
+        endSession("Your session expired. Please log in again.", true);
         return;
       }
       if (!resp.ok) throw new Error(data.error || "Could not delete account.");
-      clearSession();
+      endSession("Your account and all its fuses have been deleted.", true);
       deleteForm.hidden = true;
       deleteNumber.value = "";
-      showGate("Your account and all its fuses have been deleted.");
     } catch (err) {
       deleteConfirmBtn.disabled = false;
       setError(deleteError, err.message);
@@ -566,6 +587,14 @@
   });
 
   // --- Init ---
+
+  if (sessionSignal) {
+    sessionSignal.watch(function () {
+      // Already on the gate with no session: there is nothing to clear.
+      if (!loadSession() && !gateView.hidden) return;
+      endSession("Your session ended in another tab. Please log in again.", false);
+    });
+  }
 
   loadAccountConfig();
   if (loadSession()) {

@@ -505,7 +505,14 @@ function currentStorageUsage(excludeUploadId) {
 
 function assertStorageBudget(incomingBytes, excludeUploadId) {
   if (MAX_TOTAL_STORAGE_BYTES <= 0) return;
-  if (currentStorageUsage(excludeUploadId) + incomingBytes > MAX_TOTAL_STORAGE_BYTES) {
+  const used = currentStorageUsage(excludeUploadId);
+  if (used + incomingBytes > MAX_TOTAL_STORAGE_BYTES) {
+    // The operator needs the numbers: the disk can have space while this quota is
+    // full, because stored rows and unfinished chunked uploads count against it.
+    console.warn(
+      `Upload refused: storage budget full (${formatBytes(used)} in use, ` +
+        `${formatBytes(incomingBytes)} incoming, ${formatBytes(MAX_TOTAL_STORAGE_BYTES)} budget).`,
+    );
     throw httpError(507, "The server's storage budget is full. Please try again later.");
   }
 }
@@ -535,8 +542,10 @@ function enforceUploadBudget(req, res, next) {
   if (!Number.isFinite(declared) || declared <= 0) {
     return res.status(411).json({ error: "Uploads must declare their size." });
   }
-  if (Number.isFinite(declared) && declared > 0 && currentStorageUsage() + declared > MAX_TOTAL_STORAGE_BYTES) {
-    return res.status(507).json({ error: "The server's storage budget is full. Please try again later." });
+  try {
+    assertStorageBudget(declared);
+  } catch (err) {
+    return res.status(err.status || 507).json({ error: err.publicMessage || "The server's storage budget is full. Please try again later." });
   }
   next();
 }
@@ -1262,8 +1271,10 @@ app.post("/api/upload/complete", limitUploadComplete, async (req, res) => {
     // Reserve the bytes and claim the session in one synchronous section, before
     // any await. Every concurrent call used to pass the same budget check and
     // assemble its own copy; now one call reserves, and the others find no
-    // session directory and answer 404.
-    releaseStorage = reserveStorageBudget(totalSize, uploadId);
+    // session directory and answer 404. The reservation covers two copies: the
+    // chunks stay on disk while the joined file is written, and the chunks are
+    // deleted only after the row is in, so the peak is 2 x totalSize.
+    releaseStorage = reserveStorageBudget(totalSize * 2, uploadId);
     try {
       fs.renameSync(uploadDir, claimDir);
     } catch (err) {

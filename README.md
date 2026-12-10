@@ -154,7 +154,7 @@ All settings are read from `.env`.
 | `FUSE_PASSWORD_FUSE_MAX_ATTEMPTS` | `0` | Wrong share passwords allowed for one fuse across all addresses. Off by default: anyone who holds the link could send them and lock the real recipient out. Set it above 0 for a weak password on a widely shared link |
 | `FUSE_PASSWORD_FUSE_WINDOW_MINUTES` | `60` | Window for counting wrong passwords for one fuse |
 | `FUSE_PASSWORD_FUSE_BLOCK_MINUTES` | `60` | Block time for a fuse's password gate after too many wrong passwords |
-| `FUSE_MAX_TOTAL_STORAGE_BYTES` | `10737418240` | Bytes of stored uploads plus bytes actually received by chunked uploads in progress. `0` removes the ceiling |
+| `FUSE_MAX_TOTAL_STORAGE_BYTES` | `10737418240` | Bytes of stored uploads plus bytes actually received by chunked uploads in progress. A chunked upload counts twice while it is joined, because its chunks and the new file are both on disk. `0` removes the ceiling |
 | `FUSE_UPLOAD_MAX_REQUESTS` | `30` | Uploads and chunked upload starts allowed per address in the window |
 | `FUSE_UPLOAD_CHUNK_MAX_REQUESTS` | `300` | Chunk requests allowed per address in the window. The default grows to twice the largest chunk count of one upload when that is bigger |
 | `FUSE_UPLOAD_WINDOW_MINUTES` | `15` | Window for the upload limits |

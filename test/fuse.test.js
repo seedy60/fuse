@@ -763,3 +763,70 @@ test("a parallel burst of wrong passwords stops at the per-address limit", async
     assert.equal(await guess("secret"), 429);
   }, { FUSE_PASSWORD_MAX_ATTEMPTS: "3" });
 });
+
+// Regression check for security-audit6.md: while a chunked upload is joined, the
+// chunk files and the joined file are both on disk, so the budget must hold room
+// for two copies until the chunks are gone.
+test("a chunked completion reserves room for the chunks and the joined file", async () => {
+  await withServer(async ({ base, workDir }) => {
+    const totalSize = 950000;
+    const totalChunks = 2;
+    const started = await startSession(base, totalSize);
+    assert.equal(started.status, 200, JSON.stringify(started.body));
+    const uploadId = started.body.uploadId;
+    const half = Math.floor(totalSize / 2);
+    assert.equal((await sendChunk(base, uploadId, 0, totalChunks, totalSize, half)).status, 200);
+    assert.equal((await sendChunk(base, uploadId, 1, totalChunks, totalSize, totalSize - half)).status, 200);
+
+    // Joining needs 1 900 000 bytes on disk at the peak, over the 1 500 000 budget.
+    const completed = await completeSession(base, uploadId, totalChunks, totalSize);
+    assert.equal(completed.status, 507, "the joined copy must fit beside the chunks: " + JSON.stringify(completed.body));
+
+    const stored = fs.readdirSync(path.join(workDir, "uploads")).filter((name) => !name.startsWith("."));
+    assert.equal(stored.length, 0, "a refused completion must store nothing: " + JSON.stringify(stored));
+
+    // The chunks are still there, so their bytes must still count.
+    const next = await startSession(base, 600000);
+    assert.equal(next.status, 507, "the waiting chunks must still count: " + JSON.stringify(next.body));
+  }, { FUSE_MAX_TOTAL_STORAGE_BYTES: "1500000" });
+});
+
+// Regression check for security-audit6.md: a logout in one tab must clear the
+// fuse list and its secrets in the other tabs at once, even with no network.
+test("a logout signal reaches the other open tabs", () => {
+  const { createSessionSignal, SIGNAL_KEY, SESSION_KEY } = require("../public/session-signal.js");
+
+  const writes = [];
+  const tabAStore = {
+    setItem(key, value) { writes.push([key, String(value)]); },
+  };
+  const listeners = [];
+  const tabBWindow = {
+    addEventListener(type, fn) { if (type === "storage") listeners.push(fn); },
+  };
+
+  const tabA = createSessionSignal(tabAStore, tabBWindow);
+  let cleared = 0;
+  createSessionSignal(tabAStore, tabBWindow).watch(function () { cleared += 1; });
+
+  // Tab A logs out: it writes the shared signal and drops the session entry.
+  tabA.send();
+  assert.equal(writes.length, 1);
+  assert.equal(writes[0][0], SIGNAL_KEY);
+
+  // Tab B hears both storage events and clears the dashboard each time it is told.
+  listeners.forEach((fn) => fn({ key: SIGNAL_KEY, newValue: writes[0][1] }));
+  assert.equal(cleared, 1, "the signal must clear the other tab");
+  listeners.forEach((fn) => fn({ key: SESSION_KEY, newValue: null }));
+  assert.equal(cleared, 2, "a removed shared session must clear the other tab");
+
+  // Unrelated storage writes leave the other tab alone.
+  listeners.forEach((fn) => fn({ key: "fuseTheme", newValue: "dark" }));
+  assert.equal(cleared, 2);
+
+  // A blocked store must not throw, and watch() must accept a bare target.
+  const blocked = createSessionSignal({ setItem() { throw new Error("quota"); } }, null);
+  blocked.send();
+  blocked.watch(function () { cleared += 1; });
+  assert.equal(cleared, 2);
+});
