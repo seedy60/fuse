@@ -28,15 +28,13 @@ const BASE_PATH = normalizeBasePath(process.env.FUSE_BASE_PATH);
 const UPLOAD_DIR = process.env.FUSE_UPLOAD_DIR || path.join(__dirname, "uploads");
 const CHUNK_UPLOAD_DIR = path.join(UPLOAD_DIR, ".chunks");
 const CLEANUP_INTERVAL = (parseInt(process.env.FUSE_CLEANUP_INTERVAL, 10) || 10) * 60 * 1000;
-const REQUIRE_CLAIM_CODE_DEFAULT = String(process.env.FUSE_REQUIRE_CLAIM_CODE || "true").toLowerCase() !== "false";
 const TOKEN_PEPPER = process.env.FUSE_TOKEN_PEPPER || "";
-const CLAIM_MAX_ATTEMPTS = parseInt(process.env.FUSE_CLAIM_MAX_ATTEMPTS, 10) || 5;
-const CLAIM_WINDOW_MS = (parseInt(process.env.FUSE_CLAIM_WINDOW_MINUTES, 10) || 15) * 60 * 1000;
-const CLAIM_BLOCK_MS = (parseInt(process.env.FUSE_CLAIM_BLOCK_MINUTES, 10) || 30) * 60 * 1000;
-// A password check is a 64 MiB argon2id verification, so it gets the same
-// per-address window as a claim code. The server-wide argon2 pool is the
+// A password check is a 64 MiB argon2id verification, so wrong passwords get a
+// per-address window and block time. The server-wide argon2 pool is the
 // ceiling. The fuse-wide counter below is off by default, because anyone who
 // holds the link could use it to lock the real recipient out.
+const PASSWORD_WINDOW_MS = 15 * 60 * 1000;
+const PASSWORD_BLOCK_MS = 30 * 60 * 1000;
 const PASSWORD_MAX_ATTEMPTS = parseNonNegativeInteger(process.env.FUSE_PASSWORD_MAX_ATTEMPTS, 5) || 5;
 // A share password is chosen by the uploader, so it can be weak. A counter for
 // the fuse across all addresses narrows that, but it hands the link holder a
@@ -64,6 +62,10 @@ const HSTS_ENABLED = parseBoolean(process.env.FUSE_HSTS, Boolean(SSL_CERT && SSL
 const ENCRYPTED_FILE_OVERHEAD_BYTES = 1024 * 1024;
 const UPLOAD_TIMEOUT_MINUTES = parseNonNegativeInteger(process.env.FUSE_UPLOAD_TIMEOUT_MINUTES, 60);
 const UPLOAD_TIMEOUT_MS = UPLOAD_TIMEOUT_MINUTES === 0 ? 0 : UPLOAD_TIMEOUT_MINUTES * 60 * 1000;
+// A request body that sends no data for this long is dropped, so a stalled
+// upload cannot hold its reserved budget until the request timeout. 0 disables.
+const UPLOAD_BODY_IDLE_TIMEOUT_SECONDS = parseNonNegativeInteger(process.env.FUSE_UPLOAD_BODY_IDLE_TIMEOUT_SECONDS, 90);
+const UPLOAD_BODY_IDLE_TIMEOUT_MS = UPLOAD_BODY_IDLE_TIMEOUT_SECONDS * 1000;
 const UPLOAD_CHUNK_SIZE_BYTES = parseNonNegativeInteger(process.env.FUSE_UPLOAD_CHUNK_SIZE_BYTES, 33554432) || 33554432;
 const UPLOAD_CHUNK_PARSER_LIMIT_BYTES = UPLOAD_CHUNK_SIZE_BYTES + 1048576;
 // A chunked upload can never need more records than its maximum size allows.
@@ -112,7 +114,7 @@ for (const dir of [UPLOAD_DIR, CHUNK_UPLOAD_DIR]) {
 
 const app = express();
 // Behind a reverse proxy this must be set, so req.ip is the real client address
-// for the claim and login limiters. The default trusts only the direct socket.
+// for the password and login limiters. The default trusts only the direct socket.
 // Do not set it to "true" blindly: that trusts a spoofable X-Forwarded-For. Use
 // the hop count or your proxy's address instead.
 app.set("trust proxy", TRUST_PROXY);
@@ -191,7 +193,7 @@ const chunkUpload = multer({
   limits: { ...MULTIPART_METADATA_LIMITS, fileSize: UPLOAD_CHUNK_PARSER_LIMIT_BYTES },
 });
 
-const argon2ClaimOptions = {
+const argon2AccountOptions = {
   type: argon2.argon2id,
   memoryCost: 19456,
   timeCost: 2,
@@ -283,10 +285,6 @@ function httpError(status, message) {
   return err;
 }
 
-function hashSecret(secret) {
-  return crypto.createHash("sha256").update(secret, "utf8").digest("hex");
-}
-
 function hashOwnerToken(secret) {
   return crypto.createHmac("sha256", TOKEN_PEPPER).update(secret, "utf8").digest("hex");
 }
@@ -303,15 +301,11 @@ function generateOwnerToken() {
   return crypto.randomBytes(24).toString("hex");
 }
 
-function generateClaimCode() {
-  return crypto.randomBytes(8).toString("hex").toUpperCase();
-}
-
 function getSocketKey(req) {
   return req.socket?.remoteAddress || "unknown";
 }
 
-// Proxy-aware key for credential attempts (claim codes, passwords, logins).
+// Proxy-aware key for credential attempts (passwords and logins).
 function getRequesterKey(req) {
   return req.ip || getSocketKey(req);
 }
@@ -342,9 +336,9 @@ function evictOldestIfFull(map, incomingKey) {
   if (oldest !== undefined) map.delete(oldest);
 }
 
-// Sliding-window failure tracker shared by the claim, password and login
-// limiters. Entries expire on their own and are also swept by runCleanup, so an
-// attacker cannot grow these maps without bound (e.g. one bad claim per fuse).
+// Sliding-window failure tracker shared by the password and login limiters.
+// Entries expire on their own and are also swept by runCleanup, so an attacker
+// cannot grow these maps without bound (e.g. one bad password per fuse).
 function createAttemptTracker(maxAttempts, windowMs, blockMs) {
   const state = new Map();
 
@@ -391,36 +385,23 @@ function createAttemptTracker(maxAttempts, windowMs, blockMs) {
   };
 }
 
-const claimAttempts = createAttemptTracker(CLAIM_MAX_ATTEMPTS, CLAIM_WINDOW_MS, CLAIM_BLOCK_MS);
-const passwordAttempts = createAttemptTracker(PASSWORD_MAX_ATTEMPTS, CLAIM_WINDOW_MS, CLAIM_BLOCK_MS);
+const passwordAttempts = createAttemptTracker(PASSWORD_MAX_ATTEMPTS, PASSWORD_WINDOW_MS, PASSWORD_BLOCK_MS);
 const fusePasswordAttempts = createAttemptTracker(PASSWORD_FUSE_MAX_ATTEMPTS || 1, PASSWORD_FUSE_WINDOW_MS, PASSWORD_FUSE_BLOCK_MS);
 
-function getClaimAttemptKey(fuseId, req) {
+function getFuseAttemptKey(fuseId, req) {
   return `${fuseId}:${getRequesterKey(req)}`;
 }
 
-function isClaimBlocked(fuseId, req) {
-  return claimAttempts.isBlocked(getClaimAttemptKey(fuseId, req));
-}
-
-function registerClaimFailure(fuseId, req) {
-  claimAttempts.registerFailure(getClaimAttemptKey(fuseId, req));
-}
-
-function resetClaimFailures(fuseId, req) {
-  claimAttempts.reset(getClaimAttemptKey(fuseId, req));
-}
-
 function isPasswordBlocked(fuseId, req) {
-  return passwordAttempts.isBlocked(getClaimAttemptKey(fuseId, req));
+  return passwordAttempts.isBlocked(getFuseAttemptKey(fuseId, req));
 }
 
 function registerPasswordFailure(fuseId, req) {
-  passwordAttempts.registerFailure(getClaimAttemptKey(fuseId, req));
+  passwordAttempts.registerFailure(getFuseAttemptKey(fuseId, req));
 }
 
 function resetPasswordFailures(fuseId, req) {
-  passwordAttempts.reset(getClaimAttemptKey(fuseId, req));
+  passwordAttempts.reset(getFuseAttemptKey(fuseId, req));
 }
 
 // Fuse-wide password counter: one key for the fuse, so guesses from many
@@ -490,9 +471,9 @@ const limitAccountCreate = createRateLimiter(ACCOUNT_CREATE_MAX_ATTEMPTS, ACCOUN
 // declaration costs nothing, so it must not reserve or exhaust the budget.
 const chunkSessions = new Map(); // uploadId -> { ip, declaredBytes, receivedBytes, chunks }
 
-// Bytes reserved by single-shot uploads that are on disk but not yet inserted.
-// Reserving synchronously closes the check-then-await window: two concurrent
-// uploads that both hash a password or claim code used to see the same total.
+// Bytes reserved by uploads that are on disk or still arriving but not yet
+// counted as rows. Reserving before the body is written closes the
+// check-then-write window: concurrent bodies used to pass the same check.
 let reservedUploadBytes = 0;
 
 function currentStorageUsage(excludeUploadId) {
@@ -530,23 +511,77 @@ function reserveStorageBudget(incomingBytes, excludeUploadId) {
   };
 }
 
-// Cheap pre-flight for single-shot uploads: refuse a body that cannot fit in
-// the remaining budget before multer writes it, since MAX_FILE_SIZE can exceed
-// the total budget. The post-parse check still confirms the real size.
-function enforceUploadBudget(req, res, next) {
-  if (MAX_TOTAL_STORAGE_BYTES <= 0) return next();
-  const declared = Number(req.headers["content-length"]);
-  // Without a declared size the budget could only be checked after the file is
-  // written, so that body is refused before it starts. Browsers always send the
-  // header with a multipart form.
-  if (!Number.isFinite(declared) || declared <= 0) {
-    return res.status(411).json({ error: "Uploads must declare their size." });
+// Cheap pre-flight for upload bodies: refuse a body that cannot fit in the
+// remaining budget before multer writes it, then hold its declared bytes until
+// the request ends. Reserving here stops concurrent bodies from all passing the
+// same check before any of them is counted. MAX_FILE_SIZE can exceed the total
+// budget, so the later check still confirms the real size.
+function enforceUploadBudget(routeLimitBytes, routeLimitMessage) {
+  return function (req, res, next) {
+    const declared = Number(req.headers["content-length"]);
+    const declaredSize = Number.isFinite(declared) && declared > 0 ? declared : null;
+    // A body larger than the route's parser limit is refused before it can
+    // reserve budget: otherwise one oversized declaration holds the budget
+    // until the body ends.
+    if (declaredSize !== null && declaredSize > routeLimitBytes) {
+      return res.status(413).json({ error: routeLimitMessage });
+    }
+    if (MAX_TOTAL_STORAGE_BYTES <= 0) return next();
+    // Without a declared size the budget could only be checked after the file is
+    // written, so that body is refused before it starts. Browsers always send the
+    // header with a multipart form.
+    if (declaredSize === null) {
+      return res.status(411).json({ error: "Uploads must declare their size." });
+    }
+    try {
+      req.releaseUploadBudget = reserveStorageBudget(declaredSize);
+    } catch (err) {
+      return res.status(err.status || 507).json({ error: err.publicMessage || "The server's storage budget is full. Please try again later." });
+    }
+    // A parser error or a dropped connection must not keep the reservation.
+    // release() is idempotent, so the route may release it earlier.
+    res.once("close", req.releaseUploadBudget);
+    next();
+  };
+}
+
+// Drops an upload body that sends no data for UPLOAD_BODY_IDLE_TIMEOUT_SECONDS.
+// The response close event then releases the reserved budget. Socket data is
+// observed instead of req data, so the parser keeps its own flow control.
+function limitUploadBodyIdle(req, res, next) {
+  if (UPLOAD_BODY_IDLE_TIMEOUT_MS <= 0) return next();
+  let timer = null;
+  function clear() {
+    if (timer) {
+      clearTimeout(timer);
+      timer = null;
+    }
   }
-  try {
-    assertStorageBudget(declared);
-  } catch (err) {
-    return res.status(err.status || 507).json({ error: err.publicMessage || "The server's storage budget is full. Please try again later." });
+  function finish() {
+    clear();
+    req.socket.removeListener("data", onActivity);
   }
+  function onActivity() {
+    clear();
+    timer = setTimeout(onIdle, UPLOAD_BODY_IDLE_TIMEOUT_MS);
+  }
+  function onIdle() {
+    timer = null;
+    finish();
+    if (res.headersSent) {
+      req.destroy();
+      return;
+    }
+    res.setHeader("Connection", "close");
+    res.status(408).json({ error: "Upload timed out while waiting for data." });
+    res.once("finish", () => req.destroy());
+  }
+  timer = setTimeout(onIdle, UPLOAD_BODY_IDLE_TIMEOUT_MS);
+  req.socket.on("data", onActivity);
+  req.once("end", finish);
+  req.once("aborted", finish);
+  req.once("close", finish);
+  res.once("close", finish);
   next();
 }
 
@@ -639,7 +674,6 @@ function restoreChunkSessions() {
 }
 
 function pruneLimiterState() {
-  claimAttempts.prune();
   passwordAttempts.prune();
   fusePasswordAttempts.prune();
   loginAttempts.prune();
@@ -670,15 +704,6 @@ function resetLoginFailures(req) {
   loginAttempts.reset(getLoginAttemptKey(req));
 }
 
-async function verifyClaimCode(claimCode, storedHash) {
-  if (!storedHash) return false;
-  if (storedHash.startsWith("$argon2")) {
-    return argon2.verify(storedHash, claimCode);
-  }
-  // Backward compatibility for old rows that used SHA-256.
-  return safeHashEquals(hashSecret(claimCode), storedHash);
-}
-
 // --- Account helpers ---
 // Accounts are zero-knowledge: the browser generates the account number and
 // derives a login authenticator from it (PBKDF2 + HKDF, in /crypto.js). The
@@ -700,7 +725,7 @@ function hashAccountLookup(accountNumber) {
 }
 
 function hashAccountNumber(accountNumber) {
-  return argon2.hash(accountNumber, argon2ClaimOptions);
+  return argon2.hash(accountNumber, argon2AccountOptions);
 }
 
 async function verifyAccountNumberHash(accountNumber, verifyHash) {
@@ -713,7 +738,7 @@ async function verifyAccountNumberHash(accountNumber, verifyHash) {
 
 // Precomputed once so that a login for a non-existent account still pays the
 // full argon2 cost; otherwise response timing would reveal which numbers exist.
-const decoyVerifyHashPromise = argon2.hash(crypto.randomBytes(32).toString("hex"), argon2ClaimOptions);
+const decoyVerifyHashPromise = argon2.hash(crypto.randomBytes(32).toString("hex"), argon2AccountOptions);
 // Mark handled so an (unexpected) startup failure isn't a fatal unhandled
 // rejection; real awaiters below still observe the error and fail closed.
 decoyVerifyHashPromise.catch(() => {});
@@ -1047,12 +1072,6 @@ async function createFuseRecord(options) {
   const ownerToken = generateOwnerToken();
   const ownerTokenHash = hashOwnerToken(ownerToken);
 
-  const claimRequired = parseBoolean(body.claimRequired, REQUIRE_CLAIM_CODE_DEFAULT);
-  const claimCode = claimRequired ? generateClaimCode() : null;
-  const claimCodeHash = claimCode
-    ? await hashWithSlot(claimCode, argon2ClaimOptions)
-    : null;
-
   db.insert.run({
     id,
     originalName,
@@ -1062,17 +1081,12 @@ async function createFuseRecord(options) {
     maxDownloads,
     expiresAt,
     ownerTokenHash,
-    claimCodeHash,
-    claimRequired: claimRequired ? 1 : 0,
-    claimed: claimRequired ? 0 : 1,
   });
 
   return {
     id,
     url: `${BASE_URL}/d/${id}`,
     ownerToken,
-    claimCode,
-    claimRequired,
   };
 }
 
@@ -1081,9 +1095,12 @@ async function createFuseRecord(options) {
 // fuse anonymous (account_id NULL), because accounts are optional.
 function associateFuseWithAccount(req, fuseId) {
   const session = getSessionFromRequest(req);
-  if (session && db.getAccountById.get(session.accountId)) {
-    db.setFuseAccount.run(session.accountId, fuseId);
-  }
+  if (!session) return;
+  // A logged-out token stays valid on paper until it expires, so refuse it here
+  // as requireAccount does. Otherwise it could still write into the account.
+  if (db.isSessionRevoked.get(session.tokenHash, Date.now())) return;
+  if (!db.getAccountById.get(session.accountId)) return;
+  db.setFuseAccount.run(session.accountId, fuseId);
 }
 
 function isFuseUnavailable(fuse) {
@@ -1111,7 +1128,6 @@ app.get("/api/config", (req, res) => {
     instanceName: INSTANCE_NAME,
     maxFileSize: MAX_FILE_SIZE,
     uploadChunkSize: UPLOAD_CHUNK_SIZE_BYTES,
-    requireClaimCodeDefault: REQUIRE_CLAIM_CODE_DEFAULT,
     accountNumberDigits: ACCOUNT_NUMBER_DIGITS,
     rememberDays: ACCOUNT_REMEMBER_DAYS,
     kem: KEM_ALGORITHM,
@@ -1161,7 +1177,9 @@ app.post("/api/upload/start", limitUploadStart, (req, res) => {
   }
 });
 
-app.post("/api/upload/chunk", limitUploadChunk, logUploadStart, receiveUploadChunk, (req, res) => {
+app.post("/api/upload/chunk", limitUploadChunk,
+  enforceUploadBudget(UPLOAD_CHUNK_PARSER_LIMIT_BYTES, `Upload chunk is larger than the ${formatBytes(UPLOAD_CHUNK_SIZE_BYTES)} chunk limit.`),
+  limitUploadBodyIdle, logUploadStart, receiveUploadChunk, (req, res) => {
   try {
     if (!req.file) {
       return res.status(400).json({ error: "No chunk provided." });
@@ -1208,6 +1226,10 @@ app.post("/api/upload/chunk", limitUploadChunk, logUploadStart, receiveUploadChu
       cleanupReceivedFiles(req);
       return res.status(413).json({ error: "Upload chunks exceed the size declared at start." });
     }
+    // The reservation covers this temp file until it becomes part of the
+    // session below. Release it first so the bytes are not counted twice, then
+    // count them through the session.
+    if (req.releaseUploadBudget) req.releaseUploadBudget();
     assertStorageBudget(nextReceivedBytes, uploadId);
 
     const chunkPath = getChunkFilePath(uploadDir, chunkIndex);
@@ -1222,6 +1244,8 @@ app.post("/api/upload/chunk", limitUploadChunk, logUploadStart, receiveUploadChu
     console.error("Chunked upload chunk error:", err);
     cleanupReceivedFiles(req);
     res.status(err.status || 500).json({ error: err.publicMessage || "Upload chunk failed." });
+  } finally {
+    if (req.releaseUploadBudget) req.releaseUploadBudget();
   }
 });
 
@@ -1343,16 +1367,18 @@ app.post("/api/upload/complete", limitUploadComplete, async (req, res) => {
   }
 });
 
-app.post("/api/upload", limitUploadSingle, enforceUploadBudget, logUploadStart, receiveUpload, async (req, res) => {
+app.post("/api/upload", limitUploadSingle,
+  enforceUploadBudget(MAX_FILE_SIZE + ENCRYPTED_FILE_OVERHEAD_BYTES, `File is larger than the ${formatBytes(MAX_FILE_SIZE)} limit.`),
+  limitUploadBodyIdle, logUploadStart, receiveUpload, async (req, res) => {
   let finalPath = null;
-  let releaseStorage = null;
+  // The pre-parse reservation holds this body's declared bytes, so it is
+  // released once the row is in, or on failure.
+  let releaseStorage = req.releaseUploadBudget;
 
   try {
     if (!req.file) {
       return res.status(400).json({ error: "No file provided." });
     }
-
-    releaseStorage = reserveStorageBudget(req.file.size);
 
     const id = nanoid(16);
     const { originalname, path: tmpPath, size } = req.file;
@@ -1398,8 +1424,6 @@ app.get("/api/fuse/:id", (req, res) => {
     downloadCount: fuse.download_count,
     expiresAt: fuse.expires_at,
     createdAt: fuse.created_at,
-    claimRequired: !!fuse.claim_required,
-    claimed: !!fuse.claimed,
   });
 });
 
@@ -1432,49 +1456,6 @@ app.post("/api/fuse/:id/download", async (req, res) => {
     return res.status(availability.status).json({ error: availability.error });
   }
 
-  // A fuse that requires a claim code but has no stored hash cannot be claimed
-  // by anyone (rows from before claim codes existed). Treat it as claimed rather
-  // than locking the file away for good. db.js also migrates those rows once.
-  if (fuse.claim_required && !fuse.claimed && fuse.claim_code_hash) {
-    if (isClaimBlocked(fuse.id, req)) {
-      return res.status(429).json({
-        error: "Too many incorrect claim code attempts. Please try again later.",
-        needsClaimCode: true,
-      });
-    }
-
-    const claimCode = (req.body && req.body.claimCode ? String(req.body.claimCode) : "").trim().toUpperCase();
-    if (!claimCode) {
-      return res.status(423).json({
-        error: "Claim code required before first download.",
-        needsClaimCode: true,
-      });
-    }
-
-    // Count the attempt before the argon2 wait. A parallel burst then cannot all
-    // read the same count below the limit; a correct code resets the count below.
-    registerClaimFailure(fuse.id, req);
-    let verifiedClaim;
-    try {
-      verifiedClaim = await withArgon2Slot(() => verifyClaimCode(claimCode, fuse.claim_code_hash));
-    } catch (err) {
-      console.error("Claim code verification error:", err);
-      return res.status(500).json({ error: "The claim code could not be verified." });
-    }
-    if (!verifiedClaim) {
-      return res.status(503).json({ error: "The server is busy. Please try again in a moment." });
-    }
-    if (!verifiedClaim.value) {
-      return res.status(403).json({
-        error: "Claim code is incorrect.",
-        needsClaimCode: true,
-      });
-    }
-
-    resetClaimFailures(fuse.id, req);
-    db.markClaimed.run(fuse.id);
-  }
-
   if (fuse.password_hash) {
     const { password } = req.body || {};
     if (password === undefined || password === null || password === "") {
@@ -1491,29 +1472,42 @@ app.post("/api/fuse/:id/download", async (req, res) => {
         needsPassword: true,
       });
     }
-    // Count before the argon2 wait, for the same reason as the claim code: a
-    // concurrent burst must not all pass the check on one stale count.
-    registerPasswordFailure(fuse.id, req);
-    registerFusePasswordFailure(fuse.id);
-    let verifiedPassword;
+    // The check and the failure counter run inside the argon2 slot, right before
+    // the hash. An attempt that never reaches argon2 (a full pool answers 503)
+    // is not a wrong password, so it must not count. The count is raised before
+    // the await, so a queued burst still cannot all pass on one stale count.
+    let checked;
     try {
-      verifiedPassword = await withArgon2Slot(() => argon2.verify(fuse.password_hash, password));
+      checked = await withArgon2Slot(async function () {
+        if (isPasswordBlocked(fuse.id, req) || isFusePasswordBlocked(fuse.id)) {
+          return { blocked: true, verified: false };
+        }
+        registerPasswordFailure(fuse.id, req);
+        registerFusePasswordFailure(fuse.id);
+        return { blocked: false, verified: await argon2.verify(fuse.password_hash, password) };
+      });
     } catch (err) {
       console.error("Password verification error:", err);
       return res.status(500).json({ error: "The password could not be verified." });
     }
-    if (!verifiedPassword) {
+    if (!checked) {
       return res.status(503).json({ error: "The server is busy. Please try again in a moment." });
     }
-    if (!verifiedPassword.value) {
+    if (checked.value.blocked) {
+      return res.status(429).json({
+        error: "Too many incorrect password attempts. Please try again later.",
+        needsPassword: true,
+      });
+    }
+    if (!checked.value.verified) {
       return res.status(403).json({ error: "The password is incorrect. Please try again." });
     }
     resetPasswordFailures(fuse.id, req);
     resetFusePasswordFailures(fuse.id);
   }
 
-  // Reserve the download slot atomically. Password/claim verification above
-  // awaits, so a read-then-increment would let concurrent requests exceed
+  // Reserve the download slot atomically. Password verification above awaits,
+  // so a read-then-increment would let concurrent requests exceed
   // maxDownloads (17 of 20 did). A single UPDATE with the guard closes the race.
   // The in-flight count is taken first so a concurrent cleanup defers the unlink
   // until this response has finished with the file.
@@ -1618,23 +1612,32 @@ async function withArgon2Slot(fn) {
   }
 }
 
-function limitArgon2Concurrency(req, res, next) {
-  const slot = argon2Slots.acquire();
-  if (!slot) {
-    return res.status(503).json({ error: "The server is busy. Please try again in a moment." });
-  }
-  let released = false;
-  const release = function () {
-    if (released) return;
-    released = true;
-    argon2Slots.release();
+// Wraps an account handler so its argon2 work runs inside one shared slot. The
+// slot is released in `finally`, after the handler's promise settles, so a
+// client that closes the connection cannot free it while the hash still runs.
+function withArgon2Concurrency(handler) {
+  return async function (req, res, next) {
+    const slot = argon2Slots.acquire();
+    if (!slot) {
+      return res.status(503).json({ error: "The server is busy. Please try again in a moment." });
+    }
+    await slot;
+    try {
+      await handler(req, res, next);
+    } catch (err) {
+      // An async handler that throws must not leave the request hanging or the
+      // process with an unhandled rejection.
+      console.error("Account route error:", err);
+      if (!res.headersSent) {
+        res.status(500).json({ error: "The request could not be completed. Please try again." });
+      }
+    } finally {
+      argon2Slots.release();
+    }
   };
-  res.on("finish", release);
-  res.on("close", release);
-  slot.then(next);
 }
 
-app.post("/api/account/create", limitAccountCreate, limitArgon2Concurrency, async (req, res) => {
+app.post("/api/account/create", limitAccountCreate, withArgon2Concurrency(async (req, res) => {
   const authenticator = normalizeAuthenticator(req.body && req.body.authenticator);
   if (!authenticator) {
     return res.status(400).json({ error: "A valid account authenticator is required." });
@@ -1660,9 +1663,9 @@ app.post("/api/account/create", limitAccountCreate, limitArgon2Concurrency, asyn
     console.error("Account create error:", err);
     res.status(500).json({ error: "Could not create account. Please try again." });
   }
-});
+}));
 
-app.post("/api/account/login", limitArgon2Concurrency, async (req, res) => {
+app.post("/api/account/login", withArgon2Concurrency(async (req, res) => {
   if (isLoginBlocked(req)) {
     return res.status(429).json({ error: "Too many login attempts. Please try again later." });
   }
@@ -1690,7 +1693,7 @@ app.post("/api/account/login", limitArgon2Concurrency, async (req, res) => {
   const remember = Boolean(req.body && req.body.remember) && ACCOUNT_REMEMBER_MS > 0;
   const { token, expiresAt } = issueSessionToken(account.id, remember ? ACCOUNT_REMEMBER_MS : ACCOUNT_SESSION_TTL_MS);
   res.json({ sessionToken: token, expiresAt });
-});
+}));
 
 // Ends the session for this token on the server, not only in the browser. The
 // client clears its copy too, but a copied token stops working here.
@@ -1716,8 +1719,6 @@ app.get("/api/account/fuses", requireAccount, (req, res) => {
       downloadCount: fuse.download_count,
       expiresAt: fuse.expires_at,
       createdAt: fuse.created_at,
-      claimRequired: !!fuse.claim_required,
-      claimed: !!fuse.claimed,
       vaultBlob: fuse.vault_blob || null,
     });
   }
@@ -1750,7 +1751,7 @@ app.post("/api/account/vault", requireAccount, (req, res) => {
   res.json({ ok: true });
 });
 
-app.post("/api/account/delete", requireAccount, limitArgon2Concurrency, async (req, res) => {
+app.post("/api/account/delete", requireAccount, withArgon2Concurrency(async (req, res) => {
   const account = db.getAccountById.get(req.accountId);
   if (!account) {
     return res.status(404).json({ error: "Account not found." });
@@ -1782,7 +1783,7 @@ app.post("/api/account/delete", requireAccount, limitArgon2Concurrency, async (r
 
   console.log(`Account deleted: ${req.accountId} (${fuses.length} fuses removed)`);
   res.json({ ok: true, message: "Account and all fuses deleted." });
-});
+}));
 
 // Serves an HTML page with a <base> tag injected so the page's relative asset
 // and API paths resolve correctly whether Fuse is mounted at the root ("/") or
@@ -1805,6 +1806,27 @@ app.get("/d/:id", (req, res) => sendHtml(res, "index.html"));
 app.get("/revoke/:id", (req, res) => sendHtml(res, "revoke.html"));
 
 app.get("/account", (req, res) => sendHtml(res, "account.html"));
+
+// Final error handler. Malformed requests (invalid JSON, oversized bodies) get a
+// short JSON reply, never Express's default page with err.stack.
+app.use(function (err, req, res, next) {
+  const status = Number.isInteger(err && err.status) && err.status >= 400 && err.status < 600 ? err.status : 500;
+  if (status >= 500) {
+    console.error("Unhandled request error:", err);
+  } else {
+    console.warn(`Rejected malformed request: ${status} (${safeLogValue((err && (err.type || err.name)) || "error")})`);
+  }
+  if (res.headersSent) {
+    req.destroy();
+    return;
+  }
+  const message =
+    status === 400 ? "The request could not be parsed." :
+    status === 413 ? "The request body is too large." :
+    status === 500 ? "The request could not be completed. Please try again." :
+    "The request is invalid.";
+  res.status(status).json({ error: message });
+});
 
 // --- Cleanup ---
 

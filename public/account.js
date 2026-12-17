@@ -375,6 +375,8 @@
       data = await resp.json().catch(function () { return {}; });
       if (!resp.ok) throw new Error(data.error || "Could not load your fuses.");
     } catch (err) {
+      // A session that ended during the request must not show its error either.
+      if (epoch !== sessionEpoch) return false;
       const p = document.createElement("p");
       p.className = "field-error";
       p.setAttribute("role", "alert");
@@ -398,6 +400,9 @@
         }
       }
     }
+    // The decrypt loop awaits, so the session may have ended since the last
+    // check. Do not refill the list that the session end cleared.
+    if (epoch !== sessionEpoch) return false;
     renderFuses(fuses);
     return true;
   }
@@ -411,9 +416,6 @@
     }
     if (fuse.expiresAt) {
       parts.push("expires " + new Date(fuse.expiresAt + "Z").toLocaleString());
-    }
-    if (fuse.claimRequired) {
-      parts.push(fuse.claimed ? "claimed" : "claim code required");
     }
     return parts.join(" · ");
   }

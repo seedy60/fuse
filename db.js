@@ -18,11 +18,7 @@ db.exec(`
     expires_at    TEXT,
     created_at    TEXT NOT NULL DEFAULT (datetime('now')),
     blown         INTEGER NOT NULL DEFAULT 0,
-    owner_token_hash TEXT,
-    claim_code_hash TEXT,
-    claim_required INTEGER NOT NULL DEFAULT 1,
-    claimed       INTEGER NOT NULL DEFAULT 0,
-    claimed_at    TEXT
+    owner_token_hash TEXT
   )
 `);
 
@@ -37,10 +33,21 @@ function ensureColumn(columnName, definition) {
 }
 
 ensureColumn("owner_token_hash", "owner_token_hash TEXT");
-ensureColumn("claim_code_hash", "claim_code_hash TEXT");
-ensureColumn("claim_required", "claim_required INTEGER NOT NULL DEFAULT 1");
-ensureColumn("claimed", "claimed INTEGER NOT NULL DEFAULT 0");
-ensureColumn("claimed_at", "claimed_at TEXT");
+
+// The claim code feature is gone. Older databases still have its four columns;
+// drop them so no stale value suggests a code check that no longer exists. A
+// failed drop leaves the columns unused, which is harmless.
+for (const legacyColumn of ["claim_code_hash", "claim_required", "claimed", "claimed_at"]) {
+  const hasColumn = db.prepare("PRAGMA table_info(fuses)").all().some(function (col) {
+    return col.name === legacyColumn;
+  });
+  if (!hasColumn) continue;
+  try {
+    db.exec(`ALTER TABLE fuses DROP COLUMN ${legacyColumn}`);
+  } catch (err) {
+    console.warn(`Could not drop the unused ${legacyColumn} column: ${err.message}`);
+  }
+}
 
 // Optional accounts. A fuse can belong to an account (account_id) or stay
 // anonymous (NULL). Accounts store one-way values only: a peppered HMAC for the
@@ -60,15 +67,6 @@ db.exec(`
   UPDATE fuses
   SET expires_at = NULL
   WHERE expires_at IS NOT NULL AND datetime(expires_at) IS NULL
-`);
-
-// Rows written before claim codes existed have claim_required = 1 (the column
-// default) and no code hash, so nobody could ever unlock them. Mark them claimed
-// once. The download route also treats a missing hash as claimed.
-db.exec(`
-  UPDATE fuses
-  SET claimed = 1, claimed_at = COALESCE(claimed_at, datetime('now'))
-  WHERE claimed = 0 AND claim_code_hash IS NULL
 `);
 
 db.exec(`
@@ -111,10 +109,7 @@ const insert = db.prepare(`
     password_hash,
     max_downloads,
     expires_at,
-    owner_token_hash,
-    claim_code_hash,
-    claim_required,
-    claimed
+    owner_token_hash
   )
   VALUES (
     @id,
@@ -124,10 +119,7 @@ const insert = db.prepare(`
     @passwordHash,
     @maxDownloads,
     @expiresAt,
-    @ownerTokenHash,
-    @claimCodeHash,
-    @claimRequired,
-    @claimed
+    @ownerTokenHash
   )
 `);
 
@@ -157,12 +149,6 @@ const reserveDownloadSlot = db.prepare(`
 const getLiveSize = db.prepare("SELECT COALESCE(SUM(size), 0) AS total FROM fuses");
 
 const blowFuse = db.prepare("UPDATE fuses SET blown = 1 WHERE id = ?");
-
-const markClaimed = db.prepare(`
-  UPDATE fuses
-  SET claimed = 1, claimed_at = datetime('now'), claim_code_hash = NULL
-  WHERE id = ?
-`);
 
 const getExpired = db.prepare(`
   SELECT * FROM fuses
@@ -222,7 +208,6 @@ module.exports = {
   reserveDownloadSlot,
   getLiveSize,
   blowFuse,
-  markClaimed,
   getExpired,
   getAll,
   getBlown,

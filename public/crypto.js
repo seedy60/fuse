@@ -6,7 +6,8 @@
 //
 // v3, used when the browser has ML-KEM: the AES key comes from an ML-KEM shared
 // secret. The stored header carries the KEM ciphertext. The share link carries
-// the KEM private key, so the server holds nothing it can use.
+// the KEM private key, so the server holds nothing it can use. A browser without
+// WebCrypto ML-KEM decapsulates with the JavaScript fallback in ml-kem.js.
 //
 //   header: "FUSE"(4) | 3(1) | chunkSize u32(4) | noncePrefix(8) |
 //           kemId(1) | ctLen u16(2) | kemCiphertext(1088 or 1568)
@@ -28,11 +29,11 @@
 // (iv(12) | ciphertext | tag, no header) still decrypt, for old links.
 (function (root, factory) {
   if (typeof module === "object" && module.exports) {
-    module.exports = factory(require("crypto").webcrypto || globalThis.crypto);
+    module.exports = factory(require("crypto").webcrypto || globalThis.crypto, require("./ml-kem.js"));
   } else {
-    root.FuseCrypto = factory(root.crypto);
+    root.FuseCrypto = factory(root.crypto, root.FuseMLKEM);
   }
-})(typeof self !== "undefined" ? self : this, function (webcrypto) {
+})(typeof self !== "undefined" ? self : this, function (webcrypto, MLKEM) {
   "use strict";
 
   const subtle = webcrypto.subtle;
@@ -43,6 +44,7 @@
   const NONCE_PREFIX_BYTES = 8;
   const TAG_BYTES = 16;
   const DEFAULT_CHUNK_SIZE = 16 * 1024 * 1024; // 16 MiB plaintext per chunk
+  const MIN_CHUNK_SIZE = 1024; // floor: a tiny chunk forces one AES-GCM call per record
   const VERSION_V3 = 3;
   const V3_HEADER_BASE = 20; // magic + version + chunkSize + noncePrefix + kemId + ctLen
   const KEM_ALGORITHMS = { 1: "ML-KEM-768", 2: "ML-KEM-1024" };
@@ -113,6 +115,16 @@
       bytes[4] === VERSION;
   }
 
+  // The sender controls the chunk size in the header. A huge value makes the
+  // streaming download buffer the whole file before the first decrypt, and a
+  // tiny value forces one AES-GCM call per record, so both are refused.
+  function checkChunkSize(chunkSize) {
+    if (chunkSize < MIN_CHUNK_SIZE || chunkSize > DEFAULT_CHUNK_SIZE) {
+      throw new Error("This file header has an invalid chunk size.");
+    }
+    return chunkSize;
+  }
+
   function parseHeader(bytes) {
     if (!bytes || bytes.length < 5) return null;
     const isFuse = bytes[0] === MAGIC[0] && bytes[1] === MAGIC[1] &&
@@ -122,7 +134,7 @@
     if (bytes[4] === VERSION && bytes.length >= HEADER_SIZE) {
       return {
         version: VERSION,
-        chunkSize: view.getUint32(5, false),
+        chunkSize: checkChunkSize(view.getUint32(5, false)),
         noncePrefix: bytes.slice(9, 17),
         headerSize: HEADER_SIZE,
       };
@@ -136,7 +148,7 @@
       return {
         version: VERSION_V3,
         kemId,
-        chunkSize: view.getUint32(5, false),
+        chunkSize: checkChunkSize(view.getUint32(5, false)),
         noncePrefix: bytes.slice(9, 17),
         headerSize: V3_HEADER_BASE + ciphertextBytes,
         kemCiphertext: bytes.slice(V3_HEADER_BASE, V3_HEADER_BASE + ciphertextBytes),
@@ -286,15 +298,34 @@
       throw new Error("The link key does not match this file.");
     }
     const kemName = KEM_ALGORITHMS[header.kemId];
-    const privateKey = await subtle.importKey(
-      "pkcs8",
-      base64UrlToBuffer(parsed.privateKey),
-      { name: kemName },
-      false,
-      ["decapsulateBits"],
-    );
-    const shared = await subtle.decapsulateBits({ name: kemName }, privateKey, header.kemCiphertext);
-    return deriveDemKey(new Uint8Array(shared), header.noncePrefix);
+    let shared;
+    if (await supportsKem(kemName)) {
+      const privateKey = await subtle.importKey(
+        "pkcs8",
+        base64UrlToBuffer(parsed.privateKey),
+        { name: kemName },
+        false,
+        ["decapsulateBits"],
+      );
+      shared = new Uint8Array(await subtle.decapsulateBits({ name: kemName }, privateKey, header.kemCiphertext));
+    } else if (MLKEM && MLKEM.supports(kemName)) {
+      // No WebCrypto ML-KEM in this browser: decapsulate in JavaScript.
+      const seed = MLKEM.seedFromPkcs8(base64UrlToBuffer(parsed.privateKey));
+      shared = MLKEM.decapsulate(kemName, seed, header.kemCiphertext);
+    } else {
+      const err = new Error("This browser cannot open " + kemName + " links.");
+      err.name = "KemUnsupportedError";
+      throw err;
+    }
+    return deriveDemKey(shared, header.noncePrefix);
+  }
+
+  // True when the browser can open a v3 link for this KEM set: either WebCrypto
+  // has ML-KEM, or the JavaScript fallback is loaded.
+  async function supportsKemDownload(kemName) {
+    if (!KEM_IDS[kemName]) return false;
+    if (MLKEM && MLKEM.supports(kemName)) return true;
+    return supportsKem(kemName);
   }
 
   async function importRawLinkKey(keyString) {
@@ -555,7 +586,7 @@
     bufferToBase64Url, base64UrlToBuffer,
     generateKey, exportKey, importKey, randomNoncePrefix,
     uint32be, uint16be, buildHeader, isV2, isV3, buildV3Header, parseHeader, chunkIv, chunkAad,
-    parseKeyString, supportsKem, createV3File, createV2File, createFileEnvelope, deriveDemKey,
+    parseKeyString, supportsKem, supportsKemDownload, createV3File, createV2File, createFileEnvelope, deriveDemKey,
     encryptChunk, decryptChunk, decryptLegacyBlob,
     decryptBufferToBlob, decryptStream, decryptStreamToBlob,
     generateAccountNumber, deriveAccountKeys, importVaultKey,

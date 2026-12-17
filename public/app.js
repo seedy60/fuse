@@ -26,7 +26,6 @@
   const maxDownloads = document.getElementById("max-downloads");
   const maxDownloadsError = document.getElementById("max-downloads-error");
   const passwordField = document.getElementById("password");
-  const claimRequiredField = document.getElementById("claim-required");
   const kemNotice = document.getElementById("kem-notice");
 
   const progressArea = document.getElementById("progress-area");
@@ -39,8 +38,6 @@
 
   const shareLink = document.getElementById("share-link");
   const shareKey = document.getElementById("share-key");
-  const claimCodeBox = document.getElementById("claim-code-box");
-  const claimCodeField = document.getElementById("claim-code");
   const passwordBox = document.getElementById("password-box");
   const sharePassword = document.getElementById("share-password");
   const ownerTokenField = document.getElementById("owner-token");
@@ -48,7 +45,6 @@
   const copyFullBtn = document.getElementById("copy-full-btn");
   const copyLinkBtn = document.getElementById("copy-link-btn");
   const copyKeyBtn = document.getElementById("copy-key-btn");
-  const copyClaimBtn = document.getElementById("copy-claim-btn");
   const copyPasswordBtn = document.getElementById("copy-password-btn");
   const copyOwnerBtn = document.getElementById("copy-owner-btn");
   const copyRevokeLinkBtn = document.getElementById("copy-revoke-link-btn");
@@ -63,8 +59,6 @@
   const downloadStatus = document.getElementById("download-status");
   const passwordPrompt = document.getElementById("password-prompt");
   const downloadPassword = document.getElementById("download-password");
-  const claimPrompt = document.getElementById("claim-prompt");
-  const downloadClaimCode = document.getElementById("download-claim-code");
   const downloadActionRow = document.getElementById("download-action-row");
   const downloadSubmitBtn = document.getElementById("download-submit-btn");
   const downloadNoPassword = document.getElementById("download-no-password");
@@ -100,7 +94,6 @@
     originalName: "",
     size: 0,
     requiresPassword: false,
-    requiresClaim: false,
   };
 
   // --- Utility ---
@@ -136,9 +129,6 @@
       }
       if (Number.isFinite(config.uploadChunkSize) && config.uploadChunkSize > 0) {
         configuredUploadChunkSize = Math.floor(config.uploadChunkSize);
-      }
-      if (typeof config.requireClaimCodeDefault === "boolean") {
-        claimRequiredField.checked = config.requireClaimCodeDefault;
       }
       if (config.kem === "ML-KEM-768" || config.kem === "ML-KEM-1024") {
         configuredKem = config.kem;
@@ -472,7 +462,6 @@
         expiresAt,
         maxDownloads: maxDownloadsValue > 0 ? String(maxDownloadsValue) : "",
         password: passwordField.value || "",
-        claimRequired: claimRequiredField.checked ? "true" : "false",
       };
 
       // 3. Encrypt and upload chunk-by-chunk so the whole file is never buffered.
@@ -504,7 +493,6 @@
     if (uploadOptions.password) {
       formData.append("password", uploadOptions.password);
     }
-    formData.append("claimRequired", uploadOptions.claimRequired);
   }
 
   // Reads the account session shared with the account page (account.js, same
@@ -782,9 +770,6 @@
     const revokeBaseUrl = result.url.replace(/\/d\/[^/]+$/, "/revoke/" + encodeURIComponent(result.id));
     revokeLinkField.value = revokeBaseUrl + "#" + currentOwnerToken;
 
-    claimCodeBox.hidden = !result.claimRequired;
-    claimCodeField.value = result.claimCode || "";
-
     passwordBox.hidden = !passwordField.value;
     sharePassword.value = passwordField.value || "";
 
@@ -797,7 +782,6 @@
     const downloadLimit = parseInt(maxDownloads.value, 10);
     addDetail("Download limit", downloadLimit > 0 ? String(downloadLimit) : "Unlimited");
     addDetail("Password", passwordField.value ? "Yes" : "No");
-    addDetail("Claim code", result.claimRequired ? "Required on first download" : "Not required");
     addDetail("Encryption", kemName
       ? "AES-256-GCM + " + kemName
       : "AES-256-GCM only. This browser has no ML-KEM, so the file has no post-quantum layer.");
@@ -885,10 +869,6 @@
     copyValue(shareKey, copyKeyBtn, "Copy key", "Key copied.");
   });
 
-  copyClaimBtn.addEventListener("click", function () {
-    copyValue(claimCodeField, copyClaimBtn, "Copy code", "First-download code copied.");
-  });
-
   copyPasswordBtn.addEventListener("click", function () {
     copyValue(sharePassword, copyPasswordBtn, "Copy password", "Password copied.");
   });
@@ -938,11 +918,9 @@
     currentFuseId = "";
     currentOwnerToken = "";
     uploadForm.reset();
-    claimCodeBox.hidden = true;
     passwordBox.hidden = true;
     shareLink.value = "";
     shareKey.value = "";
-    claimCodeField.value = "";
     sharePassword.value = "";
     ownerTokenField.value = "";
     revokeLinkField.value = "";
@@ -980,7 +958,6 @@
     currentDownloadState.fuseId = fuseId;
     currentDownloadState.keyString = keyString;
     currentDownloadState.requiresPassword = false;
-    currentDownloadState.requiresClaim = false;
 
     document.title = "Download file \u2014 " + instanceName();
     showView(downloadView);
@@ -1019,7 +996,6 @@
       addDl("Size", formatSize(info.size));
       if (info.expiresAt) addDl("Expires", new Date(info.expiresAt + "Z").toLocaleString());
       if (info.maxDownloads) addDl("Download limit", info.downloadCount + " / " + info.maxDownloads);
-      if (info.claimRequired) addDl("Claim", info.claimed ? "Already claimed" : "Claim code required for first download");
 
       downloadInfo.appendChild(dl);
       document.title = "Download " + info.originalName + " \u2014 " + instanceName();
@@ -1030,16 +1006,12 @@
       currentDownloadState.originalName = info.originalName || "";
       currentDownloadState.size = Number(info.size) || 0;
       currentDownloadState.requiresPassword = !!info.hasPassword;
-      currentDownloadState.requiresClaim = !!info.claimRequired && !info.claimed;
 
       passwordPrompt.hidden = !currentDownloadState.requiresPassword;
-      claimPrompt.hidden = !currentDownloadState.requiresClaim;
       downloadActionRow.hidden = false;
       downloadNoPassword.hidden = true;
 
-      if (currentDownloadState.requiresClaim) {
-        downloadClaimCode.focus();
-      } else if (currentDownloadState.requiresPassword) {
+      if (currentDownloadState.requiresPassword) {
         downloadPassword.focus();
       } else {
         downloadSubmitBtn.focus();
@@ -1049,20 +1021,37 @@
     }
   }
 
+  function kemDownloadBlockedMessage(kemName) {
+    return "This browser cannot open " + (kemName || "ML-KEM") + " links. Use a browser with ML-KEM, such as Chrome 156 or Edge 155 or later.";
+  }
+
   async function performDownload() {
     const fuseId = currentDownloadState.fuseId;
     const keyString = currentDownloadState.keyString;
     const password = currentDownloadState.requiresPassword ? downloadPassword.value : null;
-    const claimCode = currentDownloadState.requiresClaim ? downloadClaimCode.value : null;
 
     downloadError.textContent = "";
-    downloadClaimCode.removeAttribute("aria-invalid");
     if (downloadSubmitBtn) downloadSubmitBtn.disabled = true;
     if (downloadDirectBtn) downloadDirectBtn.disabled = true;
 
     function reenable() {
       if (downloadSubmitBtn) downloadSubmitBtn.disabled = false;
       if (downloadDirectBtn) downloadDirectBtn.disabled = false;
+    }
+
+    // A v3 link needs ML-KEM. Check before the request, so a browser with
+    // neither WebCrypto ML-KEM nor the JavaScript fallback does not use a
+    // download slot or fetch the file.
+    const parsedKey = FuseCrypto.parseKeyString(keyString);
+    if (parsedKey) {
+      const kemName = FuseCrypto.KEM_ALGORITHMS[parsedKey.kemId];
+      const supported = await FuseCrypto.supportsKemDownload(kemName).catch(function () { return false; });
+      if (!supported) {
+        showDownloadError(kemDownloadBlockedMessage(kemName), true);
+        announceStatus(downloadStatus, "Download failed: this browser cannot open " + kemName + " links.");
+        reenable();
+        return;
+      }
     }
 
     // Large files only: pick the destination now, while the click still counts as
@@ -1089,7 +1078,6 @@
     try {
       const payload = {};
       if (password) payload.password = password;
-      if (claimCode) payload.claimCode = String(claimCode).trim().toUpperCase();
 
       const resp = await fetch("api/fuse/" + encodeURIComponent(fuseId) + "/download", {
         method: "POST",
@@ -1100,12 +1088,7 @@
       if (!resp.ok) {
         const err = await resp.json().catch(function () { return {}; });
         const isAuthFailure = err.needsPassword || resp.status === 401;
-        if (err.needsClaimCode) {
-          showDownloadError(err.error || "Claim code required.");
-          announceStatus(downloadStatus, "Download failed: claim code required.");
-          downloadClaimCode.setAttribute("aria-invalid", "true");
-          downloadClaimCode.focus();
-        } else if (err.needsPassword) {
+        if (err.needsPassword) {
           showDownloadError("Password required. Please enter the password and try again.");
           announceStatus(downloadStatus, "Download failed: password required.");
         } else {
@@ -1197,7 +1180,9 @@
       // cannot reach). The error name distinguishes the common causes.
       const name = (err && err.name) || "";
       let message;
-      if (name === "OperationError") {
+      if (name === "KemUnsupportedError" || name === "NotSupportedError") {
+        message = kemDownloadBlockedMessage();
+      } else if (name === "OperationError" || name === "DataError") {
         message = "Decryption failed: the key in the link may be wrong or incomplete, or the file may be corrupted.";
       } else if (name === "QuotaExceededError") {
         message = "Could not save the file: your device is out of storage space.";
@@ -1220,13 +1205,6 @@
   });
 
   downloadPassword.addEventListener("keydown", function (e) {
-    if (e.key === "Enter") {
-      e.preventDefault();
-      performDownload();
-    }
-  });
-
-  downloadClaimCode.addEventListener("keydown", function (e) {
     if (e.key === "Enter") {
       e.preventDefault();
       performDownload();

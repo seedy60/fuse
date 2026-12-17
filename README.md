@@ -8,7 +8,7 @@ Fuse is a Node.js web service for sending files privately.
 
 Your browser encrypts a file before it leaves your computer. The server stores encrypted bytes and nothing else. The key that opens the file sits in the link fragment, the part after the `#`, which browsers never send to a server. Anyone with the full link can open the file, so send the link and any code or password over a different path.
 
-You can set files to expire, limit the number of downloads, add a password, and require a claim code on the first download. Accounts are optional and need no email address or personal details.
+You can set files to expire, limit the number of downloads, and add a password. Accounts are optional and need no email address or personal details.
 
 ## Encryption
 
@@ -22,7 +22,7 @@ Firefox 157 and WebKit 27.2 do not have ML-KEM in WebCrypto at the time of writi
 
 Set `FUSE_KEM_REQUIRED=true` to refuse those browsers instead. The form then shows why it blocked the upload, with a link to the browser list above, and the upload never starts. The server cannot check this itself, because it never parses the file. It only tells the page what the setting is, so a browser with a changed client script can still send a v2 file.
 
-Downloads read the format from the file itself, so links made before this change, links made without ML-KEM, and links made with either parameter set all keep working.
+Downloads read the format from the file itself, so links made before this change, links made without ML-KEM, and links made with either parameter set all keep working. A browser without WebCrypto ML-KEM can open a v3 link too: the download page decapsulates the key with the vendored `@noble/post-quantum` library in `public/vendor/noble/`, through the adapter in `public/ml-kem.js`.
 
 The decryption key never crosses the network in a way that the server can read, and the server never has a copy of it.
 
@@ -33,7 +33,6 @@ The decryption key never crosses the network in a way that the server can read, 
 - Expiry after a number of days, or on a specific date.
 - An optional maximum download count.
 - An optional password, hashed on the server with Argon2id.
-- An optional claim code that is needed for the first download. Claim codes are hashed with Argon2id too.
 - A one-time owner revoke token that blows the fuse at once.
 - Automatic removal of expired and fully downloaded fuses.
 
@@ -135,11 +134,7 @@ All settings are read from `.env`.
 | `FUSE_CHUNK_UPLOAD_TTL_HOURS` | `24` | Hours before an unfinished chunked upload is removed |
 | `FUSE_CHUNK_IDLE_MINUTES` | `30` | Minutes without a chunk before an unfinished upload is dropped and its slot freed. `0` disables the check |
 | `FUSE_CLEANUP_INTERVAL` | `10` | Minutes between cleanup passes for expired and finished fuses |
-| `FUSE_REQUIRE_CLAIM_CODE` | `true` | Tick the claim code box by default for new uploads |
 | `FUSE_TOKEN_PEPPER` | required | Secret for the HMAC hashes of owner revoke tokens. At least 16 characters, and not the placeholder |
-| `FUSE_CLAIM_MAX_ATTEMPTS` | `5` | Wrong claim codes allowed per address in the window |
-| `FUSE_CLAIM_WINDOW_MINUTES` | `15` | Window for counting wrong claim codes |
-| `FUSE_CLAIM_BLOCK_MINUTES` | `30` | Block time after too many wrong claim codes |
 | `FUSE_ACCOUNT_PEPPER` | required | Secret for the HMAC lookup hashes of account authenticators |
 | `FUSE_SESSION_SECRET` | random at start | Secret that signs account sessions. If empty, a random one is made at start and sessions end on restart |
 | `FUSE_ACCOUNT_NUMBER_DIGITS` | `20` | Digits in a generated account number, minimum 16 |
@@ -174,19 +169,18 @@ To serve Fuse under a sub-path such as `example.com/fuse`, set `FUSE_BASE_PATH=/
 
 1. Open Fuse.
 2. Choose a file, or drag one onto the page.
-3. Pick the fuse options: expiry, download limit, password and claim code.
+3. Pick the fuse options: expiry, download limit and password.
 4. Press Encrypt & Upload.
 5. Save the owner revoke token, if you want a way to blow the fuse early.
-6. Send the share link. Send the claim code or password separately.
+6. Send the share link. Send the password separately.
 
 The share screen shows which encryption the file got, and the full link with the key on the end.
 
 ### Download a file
 
 1. Open the share link.
-2. Enter the claim code if the sender set one.
-3. Enter the password if the file has one.
-4. Press Download.
+2. Enter the password if the file has one.
+3. Press Download.
 
 The browser fetches the encrypted bytes, decrypts them, and saves the file with its original name. Large downloads use the File System Access API where the browser has it, which writes straight to disk.
 
@@ -242,7 +236,7 @@ With one of the two missing, Fuse serves plain HTTP. Behind a proxy that termina
 | `npm run dev` | Run the server and restart on file changes |
 | `npm test` | Run the regression tests |
 
-The tests start the real server in a temporary folder with its own database and upload folder, on a free port. They check the upload accounting, the claim code migration, the Argon2 shedding, the chunk limit, and ML-KEM encryption for both parameter sets.
+The tests start the real server in a temporary folder with its own database and upload folder, on a free port. They check the upload accounting, the claim code column removal, the Argon2 shedding, the chunk limit, and ML-KEM encryption for both parameter sets.
 
 ## Licence
 

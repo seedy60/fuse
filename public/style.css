@@ -486,7 +486,6 @@ button.danger:hover:not(:disabled) {
   margin-top: 1.5rem;
 }
 
-#claim-prompt,
 #password-prompt {
   margin-top: 1rem;
 }

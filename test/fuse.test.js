@@ -1,7 +1,6 @@
 // Regression checks for the fixes in security-audit3.md:
 //   S1  a chunked session cannot store more than it declared;
-//   S2  a session that declares its full size but sends nothing blocks nothing;
-//   S4  a fuse with no claim hash downloads without a claim code.
+//   S2  a session that declares its full size but sends nothing blocks nothing.
 //
 // It also checks the v3 encryption: ML-KEM-768 and ML-KEM-1024 round trips,
 // tamper rejection, the FUSE_KEM setting, and the browser support fallback.
@@ -11,9 +10,11 @@
 const { test } = require("node:test");
 const assert = require("node:assert");
 const FuseCrypto = require("../public/crypto.js");
+const FuseMLKEM = require("../public/ml-kem.js");
 const { spawn, spawnSync } = require("node:child_process");
 const crypto = require("node:crypto");
 const fs = require("node:fs");
+const http = require("node:http");
 const os = require("node:os");
 const path = require("node:path");
 
@@ -131,7 +132,7 @@ async function completeSession(base, uploadId, totalChunks, totalSize) {
   const response = await fetch(base + "/api/upload/complete", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ uploadId, totalChunks, totalSize, originalName: "accounting.bin", claimRequired: "false" }),
+    body: JSON.stringify({ uploadId, totalChunks, totalSize, originalName: "accounting.bin" }),
   });
   return { status: response.status, body: await response.json().catch(() => ({})) };
 }
@@ -160,6 +161,40 @@ async function downloadRaw(base, fuseId, body) {
     body: JSON.stringify(body || {}),
   });
   return { status: response.status, bytes: new Uint8Array(await response.arrayBuffer()) };
+}
+
+function wait(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+// Opens a request whose body never arrives, so the server waits in the
+// multipart parser while the declared bytes are already on its books.
+function stallBody(base, pathName, declaredBytes) {
+  const url = new URL(base + pathName);
+  const request = http.request({
+    hostname: url.hostname,
+    port: url.port,
+    path: url.pathname,
+    method: "POST",
+    headers: {
+      "Content-Type": "multipart/form-data; boundary=stall",
+      "Content-Length": String(declaredBytes),
+    },
+  });
+  request.on("error", function () {});
+  request.write("--stall\r\n"); // far short of the declared body
+  return request;
+}
+
+async function uploadWithToken(base, token, bytes) {
+  const form = new FormData();
+  form.append("file", new Blob([Buffer.alloc(bytes || 1000, 0x43)]), "account.bin");
+  const response = await fetch(base + "/api/upload", {
+    method: "POST",
+    headers: { Authorization: "Bearer " + token },
+    body: form,
+  });
+  return { status: response.status, body: await response.json().catch(() => ({})) };
 }
 
 async function uploadRaw(base, bytes, fields) {
@@ -254,39 +289,13 @@ test("an empty declaration does not reserve the storage budget", async () => {
     assert.equal((await startSession(base, MAX_FILE_SIZE)).status, 200);
 
     // The whole budget is still available to a real upload.
-    const real = await uploadFile(base, 1900000, { claimRequired: "false" });
+    const real = await uploadFile(base, 1900000);
     assert.equal(real.status, 200);
     assert.ok(real.body.id, "a real upload must still be accepted");
   });
 });
 
-test("a fuse with no claim hash downloads without a claim code", async () => {
-  await withServer(async ({ base, workDir }) => {
-    // Positive control: a normal claim-gated fuse still needs its code.
-    const gated = await uploadFile(base, 5000, { claimRequired: "true" });
-    assert.equal(gated.status, 200);
-    assert.equal((await download(base, gated.body.id, {})).status, 423);
-
-    // A fuse with no stored hash, as written before claim codes existed.
-    const legacy = await uploadFile(base, 5000, { claimRequired: "false" });
-    assert.equal(legacy.status, 200);
-
-    const Database = require("better-sqlite3");
-    const db = new Database(path.join(workDir, "fuse.db"));
-    db.prepare("UPDATE fuses SET claim_required = 1, claimed = 0, claimed_at = NULL, claim_code_hash = NULL WHERE id = ?")
-      .run(legacy.body.id);
-    db.close();
-
-    const meta = await fetch(base + "/api/fuse/" + legacy.body.id).then((r) => r.json());
-    assert.equal(meta.claimRequired, true);
-    assert.equal(meta.claimed, false);
-
-    assert.equal((await download(base, legacy.body.id, {})).status, 200, "a missing hash must not lock the file away");
-    assert.equal((await download(base, legacy.body.id, {})).bytes, 5000);
-  });
-});
-
-test("loading db.js marks pre-claim-code fuses as claimed", () => {
+test("loading db.js drops the unused claim code columns", () => {
   const workDir = fs.mkdtempSync(path.join(os.tmpdir(), "fuse-migration-"));
   const dbPath = path.join(workDir, "fuse.db");
   const runDb = () => spawnSync(process.execPath, ["db.js"], {
@@ -299,47 +308,38 @@ test("loading db.js marks pre-claim-code fuses as claimed", () => {
     fs.copyFileSync(path.join(ROOT, "db.js"), path.join(workDir, "db.js"));
     const Database = require("better-sqlite3");
 
-    // The schema as it was before claim codes existed: no claim columns at all.
+    // An older database that still has the claim code columns.
     const seed = new Database(dbPath);
     seed.exec(`
       CREATE TABLE fuses (
         id TEXT PRIMARY KEY, original_name TEXT NOT NULL, file_path TEXT NOT NULL,
         size INTEGER NOT NULL, password_hash TEXT, max_downloads INTEGER,
         download_count INTEGER NOT NULL DEFAULT 0, expires_at TEXT,
-        created_at TEXT NOT NULL DEFAULT (datetime('now')), blown INTEGER NOT NULL DEFAULT 0
+        created_at TEXT NOT NULL DEFAULT (datetime('now')), blown INTEGER NOT NULL DEFAULT 0,
+        claim_code_hash TEXT, claim_required INTEGER NOT NULL DEFAULT 1,
+        claimed INTEGER NOT NULL DEFAULT 0, claimed_at TEXT
       )
     `);
     seed.prepare("INSERT INTO fuses (id, original_name, file_path, size) VALUES ('old1','a.bin','/tmp/a',10)").run();
-    seed.prepare("INSERT INTO fuses (id, original_name, file_path, size) VALUES ('old2','b.bin','/tmp/b',20)").run();
     seed.close();
 
     const first = runDb();
     assert.equal(first.status, 0, first.stderr);
 
     let db = new Database(dbPath);
-    const migrated = db.prepare("SELECT id, claim_required, claimed, claim_code_hash FROM fuses ORDER BY id").all();
+    const columns = db.prepare("PRAGMA table_info(fuses)").all().map((col) => col.name);
+    const kept = db.prepare("SELECT id FROM fuses").all();
     db.close();
     assert.deepEqual(
-      migrated.map((row) => [row.id, row.claim_required, row.claimed, row.claim_code_hash]),
-      [["old1", 1, 1, null], ["old2", 1, 1, null]],
-      "old rows must be marked claimed, or they can never be downloaded",
+      columns.filter((name) => name.startsWith("claim")),
+      [],
+      "the claim code columns must be gone",
     );
+    assert.deepEqual(kept.map((row) => row.id), ["old1"], "the migration must keep the fuses");
 
-    // A row that does hold a claim hash must keep its claim open on the next load.
-    db = new Database(dbPath);
-    db.prepare(`INSERT INTO fuses (id, original_name, file_path, size, claim_required, claimed, claim_code_hash)
-      VALUES ('new1','c.bin','/tmp/c',30,1,0,'$argon2id$stored-hash')`).run();
-    db.close();
-
+    // A second load must not fail now that the columns are gone.
     const second = runDb();
     assert.equal(second.status, 0, second.stderr);
-
-    db = new Database(dbPath);
-    const openClaim = db.prepare("SELECT claimed FROM fuses WHERE id = 'new1'").get();
-    const stillClaimed = db.prepare("SELECT COUNT(*) AS n FROM fuses WHERE id LIKE 'old%' AND claimed = 1").get();
-    db.close();
-    assert.equal(openClaim.claimed, 0, "a row with a claim hash must not be migrated");
-    assert.equal(stillClaimed.n, 2);
   } finally {
     fs.rmSync(workDir, { recursive: true, force: true });
   }
@@ -365,7 +365,6 @@ test("a share password is not locked out for good unless the operator asks", asy
     await withServer(async ({ base }) => {
       const form = new FormData();
       form.append("file", new Blob([Buffer.alloc(1000, 0x44)]), "guarded.bin");
-      form.append("claimRequired", "false");
       form.append("password", "secret");
       const uploaded = await fetch(base + "/api/upload", { method: "POST", body: form });
       assert.equal(uploaded.status, 200);
@@ -407,7 +406,6 @@ test("deleting an account during a download leaves no ciphertext behind", async 
 
     const form = new FormData();
     form.append("file", new Blob([Buffer.alloc(900000, 0x43)]), "big.bin");
-    form.append("claimRequired", "false");
     const uploaded = await fetch(base + "/api/upload", {
       method: "POST",
       headers: { Authorization: "Bearer " + sessionToken },
@@ -521,7 +519,7 @@ test("ML-KEM-768 and ML-KEM-1024 files upload and download", async () => {
       assert.ok(envelope.keyString.startsWith("v3." + label + "."), envelope.keyString.slice(0, 12));
       assert.equal(envelope.header.length, 20 + ctBytes);
 
-      const uploaded = await uploadRaw(base, blob, { claimRequired: "false" });
+      const uploaded = await uploadRaw(base, blob);
       assert.equal(uploaded.status, 200, JSON.stringify(uploaded.body));
 
       // The stored bytes come back untouched, and the link decrypts them.
@@ -573,6 +571,67 @@ test("a v3 file rejects a wrong link and changed bytes", async () => {
   await assert.rejects(() => FuseCrypto.decryptBufferToBlob(swapped, envelope.keyString));
 });
 
+test("a non-KEM browser can decapsulate a v3 link in JavaScript", async () => {
+  const subtle = crypto.webcrypto.subtle;
+  for (const kemName of ["ML-KEM-768", "ML-KEM-1024"]) {
+    // The JavaScript fallback must match WebCrypto on a real generated key.
+    const pair = await subtle.generateKey({ name: kemName }, true, ["encapsulateBits", "decapsulateBits"]);
+    const pkcs8 = new Uint8Array(await subtle.exportKey("pkcs8", pair.privateKey));
+    const seed = FuseMLKEM.seedFromPkcs8(pkcs8);
+    const sealed = await subtle.encapsulateBits({ name: kemName }, pair.publicKey);
+    const ciphertext = new Uint8Array(sealed.ciphertext);
+    const expected = new Uint8Array(sealed.sharedKey);
+    assert.deepEqual(new Uint8Array(FuseMLKEM.decapsulate(kemName, seed, ciphertext)), expected);
+
+    // A tampered ciphertext must take the same implicit-rejection path.
+    const bad = new Uint8Array(ciphertext);
+    bad[0] ^= 1;
+    const expectedBad = new Uint8Array(await subtle.decapsulateBits({ name: kemName }, pair.privateKey, bad));
+    assert.deepEqual(new Uint8Array(FuseMLKEM.decapsulate(kemName, seed, bad)), expectedBad);
+
+    // The header ciphertext and the link key from a real Fuse envelope must work
+    // through the fallback and give the same shared secret as WebCrypto.
+    const envelope = await FuseCrypto.createV3File(16384, kemName);
+    const parsedKey = FuseCrypto.parseKeyString(envelope.keyString);
+    const linkSeed = FuseMLKEM.seedFromPkcs8(FuseCrypto.base64UrlToBuffer(parsedKey.privateKey));
+    const header = FuseCrypto.parseHeader(envelope.header);
+    const fallbackSecret = new Uint8Array(FuseMLKEM.decapsulate(kemName, linkSeed, header.kemCiphertext));
+    const linkKey = await subtle.importKey(
+      "pkcs8",
+      FuseCrypto.base64UrlToBuffer(parsedKey.privateKey),
+      { name: kemName },
+      false,
+      ["decapsulateBits"],
+    );
+    const nativeSecret = new Uint8Array(await subtle.decapsulateBits({ name: kemName }, linkKey, header.kemCiphertext));
+    assert.deepEqual(fallbackSecret, nativeSecret);
+    assert.equal(await FuseCrypto.supportsKemDownload(kemName), true);
+  }
+});
+
+test("the ML-KEM fallback rejects a bad key or ciphertext size", () => {
+  const seed = new Uint8Array(64);
+  const isDataError = (pattern) => (err) => err.name === "DataError" && pattern.test(err.message);
+
+  assert.throws(() => FuseMLKEM.seedFromPkcs8(new Uint8Array(0)), isDataError(/wrong size/));
+  assert.throws(() => FuseMLKEM.seedFromPkcs8(new Uint8Array(63)), isDataError(/wrong size/));
+  assert.throws(
+    () => FuseMLKEM.decapsulate("ML-KEM-768", new Uint8Array(63), new Uint8Array(1088)),
+    isDataError(/private key has the wrong size/),
+  );
+  assert.throws(
+    () => FuseMLKEM.decapsulate("ML-KEM-768", seed, new Uint8Array(1087)),
+    isDataError(/ciphertext has the wrong size/),
+  );
+  assert.throws(
+    () => FuseMLKEM.decapsulate("ML-KEM-1024", seed, new Uint8Array(1088)),
+    isDataError(/ciphertext has the wrong size/),
+  );
+  assert.throws(() => FuseMLKEM.decapsulate("ML-KEM-512", seed, new Uint8Array(1088)), /Unsupported ML-KEM/);
+  assert.equal(FuseMLKEM.supports("ML-KEM-768"), true);
+  assert.equal(FuseMLKEM.supports("ML-KEM-512"), false);
+});
+
 test("a browser without the KEM falls back to v2, or is refused when required", async () => {
   const plaintext = crypto.randomBytes(9000);
   const size = 4096;
@@ -603,7 +662,7 @@ test("FUSE_KEM=ml-kem-1024 advertises and accepts the larger set", async () => {
 
     const plaintext = crypto.randomBytes(20000);
     const { envelope, blob } = await sealFile("ML-KEM-1024", plaintext, 8192);
-    const uploaded = await uploadRaw(base, blob, { claimRequired: "false" });
+    const uploaded = await uploadRaw(base, blob);
     assert.equal(uploaded.status, 200);
 
     const stored = await downloadRaw(base, uploaded.body.id, {});
@@ -644,9 +703,9 @@ test("a fuse whose file waits for a stalled download still counts against the bu
     const storedFiles = () => fs.readdirSync(uploadsDir).filter((name) => !name.startsWith("."));
 
     // Two files leave 100 000 bytes of the 2 000 000-byte budget free.
-    const held = await uploadFile(base, 950000, { claimRequired: "false" });
+    const held = await uploadFile(base, 950000);
     assert.equal(held.status, 200, JSON.stringify(held.body));
-    const live = await uploadFile(base, 950000, { claimRequired: "false" });
+    const live = await uploadFile(base, 950000);
     assert.equal(live.status, 200, JSON.stringify(live.body));
 
     // Start the download of the first file and stop reading, so it stays open.
@@ -670,7 +729,7 @@ test("a fuse whose file waits for a stalled download still counts against the bu
     assert.equal(storedFiles().length, 2, "the revoked file must stay on disk for the open response");
 
     // 1 900 000 bytes are on the shared disk, so this body cannot fit.
-    const overflow = await uploadFile(base, 200000, { claimRequired: "false" });
+    const overflow = await uploadFile(base, 200000);
     assert.equal(overflow.status, 507, "a blown fuse that still holds its file must count: " + JSON.stringify(overflow.body));
 
     // Once the response closes, the file goes and the same body fits again.
@@ -682,7 +741,7 @@ test("a fuse whose file waits for a stalled download still counts against the bu
     }
     assert.equal(remaining.length, 1, "the revoked file must be removed after the response closes");
 
-    const fits = await uploadFile(base, 200000, { claimRequired: "false" });
+    const fits = await uploadFile(base, 200000);
     assert.equal(fits.status, 200, "the accounting must clear when the file is gone: " + JSON.stringify(fits.body));
   });
 });
@@ -737,7 +796,6 @@ test("a parallel burst of wrong passwords stops at the per-address limit", async
   await withServer(async ({ base }) => {
     const form = new FormData();
     form.append("file", new Blob([Buffer.alloc(1000, 0x45)]), "burst.bin");
-    form.append("claimRequired", "false");
     form.append("password", "secret");
     const uploaded = await fetch(base + "/api/upload", { method: "POST", body: form });
     assert.equal(uploaded.status, 200);
@@ -794,7 +852,7 @@ test("a refused join frees its chunks", async () => {
     assert.equal((await sendChunk(base, uploadId, 1, totalChunks, totalSize, totalSize - half)).status, 200);
 
     // Another upload takes the room the join needs: 950 000 + 900 000 of 2 000 000.
-    const filler = await uploadFile(base, 900000, { claimRequired: "false" });
+    const filler = await uploadFile(base, 900000);
     assert.equal(filler.status, 200, JSON.stringify(filler.body));
 
     const completed = await completeSession(base, uploadId, totalChunks, totalSize);
@@ -953,4 +1011,300 @@ test("the storage report refuses to delete every row without --force", () => {
   } finally {
     fs.rmSync(workDir, { recursive: true, force: true });
   }
+});
+
+// Regression check for SECURITY-AUDIT.md finding 1: a single-shot body that is
+// still arriving must hold its declared bytes, so another upload cannot pass
+// the same budget check while the first body is not yet counted.
+test("a single-shot body still arriving holds the storage budget", async () => {
+  await withServer(async ({ base }) => {
+    const stalled = stallBody(base, "/api/upload", 900000);
+    await wait(200);
+
+    // 900 000 declared plus 900 000 more cannot fit in 1 500 000.
+    const refused = await uploadFile(base, 900000);
+    assert.equal(refused.status, 507, "the stalled body must already count: " + JSON.stringify(refused.body));
+
+    stalled.destroy();
+    await wait(300);
+
+    // The dropped body must return its reservation.
+    const accepted = await uploadFile(base, 900000);
+    assert.equal(accepted.status, 200, "a dropped body must free its reservation: " + JSON.stringify(accepted.body));
+  }, { FUSE_MAX_TOTAL_STORAGE_BYTES: "1500000" });
+});
+
+// Regression check for SECURITY-AUDIT.md finding 1 (medium): a declared size
+// above the route limit is refused, and an idle body is dropped after the
+// no-data timeout so it cannot hold the budget for 60 minutes.
+function declaredOnlyRequest(base, pathName, declaredBytes) {
+  const url = new URL(base + pathName);
+  return new Promise((resolve, reject) => {
+    const request = http.request({
+      hostname: url.hostname,
+      port: url.port,
+      path: url.pathname,
+      method: "POST",
+      headers: {
+        "Content-Type": "multipart/form-data; boundary=x",
+        "Content-Length": String(declaredBytes),
+      },
+    }, (response) => {
+      let raw = "";
+      response.on("data", (chunk) => { raw += chunk; });
+      response.on("end", () => {
+        request.destroy();
+        let body = {};
+        try { body = JSON.parse(raw); } catch (_) { body = {}; }
+        resolve({ status: response.statusCode, body });
+      });
+    });
+    request.on("error", reject);
+    request.flushHeaders();
+  });
+}
+
+test("an upload that declares more than the route limit is refused before reserving", async () => {
+  await withServer(async ({ base }) => {
+    // Single route limit is MAX_FILE_SIZE (1 000 000) + 1 MiB overhead.
+    const single = await declaredOnlyRequest(base, "/api/upload", 3000000);
+    assert.equal(single.status, 413, JSON.stringify(single.body));
+    // Chunk route limit is the chunk size (65 536) + 1 MiB overhead.
+    const chunk = await declaredOnlyRequest(base, "/api/upload/chunk", 2000000);
+    assert.equal(chunk.status, 413, JSON.stringify(chunk.body));
+
+    // Neither refusal may keep any of the budget.
+    const real = await uploadFile(base, 1900000);
+    assert.equal(real.status, 200, JSON.stringify(real.body));
+  });
+});
+
+test("an idle single upload body is dropped and frees its reservation", async () => {
+  await withServer(async ({ base }) => {
+    const stalled = stallBody(base, "/api/upload", 900000);
+    let stalledStatus = null;
+    stalled.on("response", (response) => {
+      stalledStatus = response.statusCode;
+      response.resume();
+    });
+    await wait(200);
+
+    const refused = await uploadFile(base, 900000);
+    assert.equal(refused.status, 507, "the stalled body must hold the budget first");
+
+    // The idle timeout (1 s in this test) answers 408 and closes the request.
+    await wait(1700);
+    assert.equal(stalledStatus, 408, "the idle body must get a 408");
+
+    const accepted = await uploadFile(base, 900000);
+    assert.equal(accepted.status, 200, "the idle body must free its reservation: " + JSON.stringify(accepted.body));
+  }, { FUSE_MAX_TOTAL_STORAGE_BYTES: "1500000", FUSE_UPLOAD_BODY_IDLE_TIMEOUT_SECONDS: "1" });
+});
+
+test("an idle chunk upload body is dropped and frees its reservation", async () => {
+  await withServer(async ({ base }) => {
+    const stalled = stallBody(base, "/api/upload/chunk", 500000);
+    let stalledStatus = null;
+    stalled.on("response", (response) => {
+      stalledStatus = response.statusCode;
+      response.resume();
+    });
+    await wait(200);
+
+    const refused = await uploadFile(base, 1000000);
+    assert.equal(refused.status, 507, "the stalled chunk must hold the budget first");
+
+    await wait(1700);
+    assert.equal(stalledStatus, 408, "the idle chunk body must get a 408");
+
+    const accepted = await uploadFile(base, 1000000);
+    assert.equal(accepted.status, 200, "the idle chunk body must free its reservation: " + JSON.stringify(accepted.body));
+  }, { FUSE_MAX_TOTAL_STORAGE_BYTES: "1500000", FUSE_UPLOAD_BODY_IDLE_TIMEOUT_SECONDS: "1" });
+});
+
+// Regression check for SECURITY-AUDIT.md finding 2 (low): a header chunk size
+// below the floor is refused before the download starts decrypting records.
+test("a download header with a tiny chunk size is refused", () => {
+  const prefix = new Uint8Array(8);
+  for (const size of [1, 17, 1023]) {
+    const header = FuseCrypto.buildHeader(size, prefix);
+    assert.throws(() => FuseCrypto.parseHeader(header), /invalid chunk size/, "size " + size);
+  }
+  assert.equal(FuseCrypto.parseHeader(FuseCrypto.buildHeader(1024, prefix)).chunkSize, 1024);
+});
+
+// Regression check for SECURITY-AUDIT.md finding 3 (low): a malformed JSON body
+// gets a generic JSON reply, not the default Express page with a stack trace.
+test("a malformed JSON request gets a generic JSON error", async () => {
+  await withServer(async ({ base }) => {
+    const response = await fetch(base + "/api/upload/start", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: "{not json",
+    });
+    const text = await response.text();
+    assert.equal(response.status, 400);
+    assert.match(response.headers.get("content-type") || "", /application\/json/);
+    const body = JSON.parse(text);
+    assert.equal(typeof body.error, "string");
+    assert.ok(!/SyntaxError|at .+server\.js|node_modules/.test(text), "reply must not leak internals: " + text);
+  });
+});
+
+// Regression check for SECURITY-AUDIT.md finding 3: a chunk body is reserved
+// before it is written, so many of them cannot fill the disk past the quota.
+test("a chunk body still arriving holds the storage budget", async () => {
+  await withServer(async ({ base }) => {
+    const stalled = stallBody(base, "/api/upload/chunk", 500000);
+    await wait(200);
+
+    // 500 000 declared plus a 1 000 000-byte file cannot fit in 1 500 000.
+    const refused = await uploadFile(base, 1000000);
+    assert.equal(refused.status, 507, "the stalled chunk must already count: " + JSON.stringify(refused.body));
+
+    stalled.destroy();
+    await wait(300);
+
+    const accepted = await uploadFile(base, 1000000);
+    assert.equal(accepted.status, 200, "a dropped chunk must free its reservation: " + JSON.stringify(accepted.body));
+  }, { FUSE_MAX_TOTAL_STORAGE_BYTES: "1500000" });
+});
+
+// Regression check for SECURITY-AUDIT.md finding 2: closing the connection must
+// not hand the Argon2 slot back while the hash it protects still runs.
+test("an aborted login keeps its Argon2 slot until the hash ends", async () => {
+  await withServer(async ({ base }) => {
+    const authenticator = "A" + crypto.randomBytes(32).toString("base64url").slice(0, 42);
+    const created = await fetch(base + "/api/account/create", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ authenticator }),
+    });
+    assert.equal(created.status, 200);
+    await created.arrayBuffer();
+
+    // One login reaches the hash, then its client leaves. The request body is
+    // flushed first, so the server is already working on it.
+    const loginBody = JSON.stringify({ authenticator });
+    const abandoned = http.request({
+      hostname: new URL(base).hostname,
+      port: Number(new URL(base).port),
+      path: "/api/account/login",
+      method: "POST",
+      headers: { "Content-Type": "application/json", "Content-Length": Buffer.byteLength(loginBody) },
+    });
+    abandoned.on("error", function () {});
+    abandoned.end(loginBody);
+    await wait(5);
+    abandoned.destroy();
+
+    // The slot is still held by the running hash. One attempt may wait in the
+    // queue; the rest are shed. If the abort had freed the slot, the first one
+    // would start its own hash at once and none would be shed.
+    const probes = await Promise.all(Array.from({ length: 3 }, async () => {
+      const response = await fetch(base + "/api/account/login", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ authenticator }),
+      });
+      await response.arrayBuffer();
+      return response.status;
+    }));
+    const shed = probes.filter((status) => status === 503).length;
+    assert.ok(shed >= 2, "the running hash must keep the slot: " + JSON.stringify(probes));
+
+    // Once the hashes end, the pool takes work again.
+    await wait(1500);
+    const later = await fetch(base + "/api/account/login", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ authenticator }),
+    });
+    assert.equal(later.status, 200, "the slot must come back after the hash ends");
+    await later.arrayBuffer();
+  }, { FUSE_ACCOUNT_LOGIN_MAX_CONCURRENT: "1", FUSE_ACCOUNT_LOGIN_MAX_QUEUE: "1" });
+});
+
+// Regression check for SECURITY-AUDIT.md finding 6: a token the user logged out
+// must not attach a new fuse to the account.
+test("a logged-out token cannot attach a fuse to the account", async () => {
+  await withServer(async ({ base, workDir }) => {
+    const authenticator = "A" + crypto.randomBytes(32).toString("base64url").slice(0, 42);
+    const created = await fetch(base + "/api/account/create", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ authenticator }),
+    });
+    assert.equal(created.status, 200);
+    const { sessionToken } = await created.json();
+
+    // The token links a fuse while it is live.
+    const linked = await uploadWithToken(base, sessionToken);
+    assert.equal(linked.status, 200);
+
+    const logout = await fetch(base + "/api/account/logout", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: "Bearer " + sessionToken },
+      body: "{}",
+    });
+    assert.equal(logout.status, 200);
+
+    // The same token may still upload, but the upload stays anonymous.
+    const anonymous = await uploadWithToken(base, sessionToken);
+    assert.equal(anonymous.status, 200);
+    assert.ok(anonymous.body.id);
+
+    const Database = require("better-sqlite3");
+    const db = new Database(path.join(workDir, "fuse.db"));
+    const attached = db.prepare("SELECT id FROM fuses WHERE account_id IS NOT NULL").all();
+    db.close();
+    assert.deepEqual(
+      attached.map((row) => row.id),
+      [linked.body.id],
+      "only the fuse from the live session may be attached",
+    );
+  });
+});
+
+// Regression check for SECURITY-AUDIT.md finding 7: an attempt that cannot reach
+// argon2 because the pool is full must not count as a wrong password.
+test("a busy argon2 pool does not count as a wrong password", async () => {
+  await withServer(async ({ base }) => {
+    const form = new FormData();
+    form.append("file", new Blob([Buffer.alloc(1000, 0x48)]), "pool.bin");
+    form.append("password", "secret");
+    const uploaded = await fetch(base + "/api/upload", { method: "POST", body: form });
+    assert.equal(uploaded.status, 200);
+    const fuse = await uploaded.json();
+
+    // Two uploads with a password hold the single slot and its one queue place
+    // while they hash 64 MiB each. The share password now costs the same to check.
+    const fillers = [0x49, 0x4a].map(async function (fillByte) {
+      const fillerForm = new FormData();
+      fillerForm.append("file", new Blob([Buffer.alloc(1000, fillByte)]), "fill.bin");
+      fillerForm.append("password", "secret");
+      const response = await fetch(base + "/api/upload", { method: "POST", body: fillerForm });
+      await response.arrayBuffer();
+      return response.status;
+    });
+    await wait(30);
+
+    const busy = [];
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      const response = await fetch(base + "/api/fuse/" + fuse.id + "/download", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ password: "secret" }),
+      });
+      busy.push(response.status);
+      await response.arrayBuffer();
+    }
+    assert.deepEqual(busy, [503, 503, 503, 503, 503], "the pool must be full: " + JSON.stringify(busy));
+
+    // Those 503s changed nothing, so the correct password still works.
+    const fills = await Promise.all(fillers);
+    assert.deepEqual(fills, [200, 200], "the fillers must finish: " + JSON.stringify(fills));
+    const accepted = await download(base, fuse.id, { password: "secret" });
+    assert.equal(accepted.status, 200, "the 503s must not block this address");
+  }, { FUSE_ACCOUNT_LOGIN_MAX_CONCURRENT: "1", FUSE_ACCOUNT_LOGIN_MAX_QUEUE: "1" });
 });
