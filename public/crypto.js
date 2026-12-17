@@ -224,7 +224,7 @@
   // Asks the browser for one key pair and one encapsulation. The result is
   // cached, so a page that uploads many files probes the browser once.
   const kemProbes = new Map();
-  function supportsKem(kemName) {
+  function probeNativeKem(kemName) {
     if (!KEM_IDS[kemName]) return Promise.resolve(false);
     if (!kemProbes.has(kemName)) {
       kemProbes.set(kemName, (async function () {
@@ -240,17 +240,47 @@
     return kemProbes.get(kemName);
   }
 
+  // True when WebCrypto has ML-KEM, or when the vendored JavaScript fallback is
+  // loaded. Both paths make v3 files; without either the browser falls back to v2.
+  async function supportsKem(kemName) {
+    if (!KEM_IDS[kemName]) return false;
+    if (await probeNativeKem(kemName)) return true;
+    return Boolean(MLKEM && MLKEM.supports(kemName));
+  }
+
   // Makes the key pair, seals a fresh AES key to it, and keeps the private key
   // in the link. The server stores the header and the ciphertext, nothing else.
   async function createV3File(chunkSize, kemName) {
     const kemId = KEM_IDS[kemName];
     if (!kemId) throw new Error("This browser cannot use " + kemName + ".");
     const noncePrefix = randomNoncePrefix();
-    const pair = await subtle.generateKey({ name: kemName }, true, ["encapsulateBits", "decapsulateBits"]);
-    const sealed = await subtle.encapsulateBits({ name: kemName }, pair.publicKey);
-    const kemCiphertext = new Uint8Array(sealed.ciphertext);
-    const key = await deriveDemKey(new Uint8Array(sealed.sharedKey), noncePrefix);
-    const privateKey = await subtle.exportKey("pkcs8", pair.privateKey);
+    let kemCiphertext;
+    let key;
+    let privateKey;
+    if (await probeNativeKem(kemName)) {
+      const pair = await subtle.generateKey({ name: kemName }, true, ["encapsulateBits", "decapsulateBits"]);
+      const sealed = await subtle.encapsulateBits({ name: kemName }, pair.publicKey);
+      kemCiphertext = new Uint8Array(sealed.ciphertext);
+      key = await deriveDemKey(new Uint8Array(sealed.sharedKey), noncePrefix);
+      privateKey = await subtle.exportKey("pkcs8", pair.privateKey);
+    } else if (MLKEM && MLKEM.supports(kemName)) {
+      // No WebCrypto ML-KEM in this browser: make the key pair and encapsulate
+      // in JavaScript, with the same v3 header and link key format.
+      const seed = new Uint8Array(64);
+      webcrypto.getRandomValues(seed);
+      let sealed = null;
+      try {
+        sealed = MLKEM.encapsulate(kemName, seed);
+        kemCiphertext = sealed.ciphertext;
+        key = await deriveDemKey(sealed.sharedSecret, noncePrefix);
+        privateKey = sealed.pkcs8;
+      } finally {
+        if (sealed) sealed.sharedSecret.fill(0);
+        seed.fill(0);
+      }
+    } else {
+      throw new Error("This browser cannot use " + kemName + ".");
+    }
     const keyString = "v3." + KEM_LABELS[kemId] + "." + bufferToBase64Url(privateKey);
     return {
       kind: "v3",
@@ -325,7 +355,7 @@
   async function supportsKemDownload(kemName) {
     if (!KEM_IDS[kemName]) return false;
     if (MLKEM && MLKEM.supports(kemName)) return true;
-    return supportsKem(kemName);
+    return probeNativeKem(kemName);
   }
 
   async function importRawLinkKey(keyString) {

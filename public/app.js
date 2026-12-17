@@ -445,7 +445,8 @@
 
     try {
       // 1. Make the per-file key. v3 seals it with ML-KEM and keeps the KEM
-      //    private key in the link. A browser without ML-KEM gets v2 instead.
+      //    private key in the link. A browser with neither WebCrypto ML-KEM nor
+      //    the vendored fallback gets v2 instead.
       const envelope = await FuseCrypto.createFileEnvelope(uploadChunkPlaintextSize(), configuredKem, configuredKemRequired);
 
       // 2. Build upload metadata (independent of encryption).

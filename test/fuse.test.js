@@ -581,13 +581,16 @@ test("a non-KEM browser can decapsulate a v3 link in JavaScript", async () => {
     const sealed = await subtle.encapsulateBits({ name: kemName }, pair.publicKey);
     const ciphertext = new Uint8Array(sealed.ciphertext);
     const expected = new Uint8Array(sealed.sharedKey);
-    assert.deepEqual(new Uint8Array(FuseMLKEM.decapsulate(kemName, seed, ciphertext)), expected);
+    const inputSeed = seed.slice();
+    assert.deepEqual(new Uint8Array(FuseMLKEM.decapsulate(kemName, inputSeed, ciphertext)), expected);
+    assert.deepEqual(inputSeed, new Uint8Array(64), "decapsulate clears the input seed");
 
     // A tampered ciphertext must take the same implicit-rejection path.
     const bad = new Uint8Array(ciphertext);
     bad[0] ^= 1;
     const expectedBad = new Uint8Array(await subtle.decapsulateBits({ name: kemName }, pair.privateKey, bad));
     assert.deepEqual(new Uint8Array(FuseMLKEM.decapsulate(kemName, seed, bad)), expectedBad);
+    assert.deepEqual(seed, new Uint8Array(64), "decapsulate clears the seed for a tampered ciphertext");
 
     // The header ciphertext and the link key from a real Fuse envelope must work
     // through the fallback and give the same shared secret as WebCrypto.
@@ -596,6 +599,7 @@ test("a non-KEM browser can decapsulate a v3 link in JavaScript", async () => {
     const linkSeed = FuseMLKEM.seedFromPkcs8(FuseCrypto.base64UrlToBuffer(parsedKey.privateKey));
     const header = FuseCrypto.parseHeader(envelope.header);
     const fallbackSecret = new Uint8Array(FuseMLKEM.decapsulate(kemName, linkSeed, header.kemCiphertext));
+    assert.deepEqual(linkSeed, new Uint8Array(64), "decapsulate clears the link seed");
     const linkKey = await subtle.importKey(
       "pkcs8",
       FuseCrypto.base64UrlToBuffer(parsedKey.privateKey),
@@ -609,25 +613,63 @@ test("a non-KEM browser can decapsulate a v3 link in JavaScript", async () => {
   }
 });
 
+test("the ML-KEM fallback encapsulates a key that WebCrypto decapsulates", async () => {
+  const subtle = crypto.webcrypto.subtle;
+  for (const kemName of ["ML-KEM-768", "ML-KEM-1024"]) {
+    const seed = new Uint8Array(crypto.randomBytes(64));
+    const expectedSeed = seed.slice();
+    const sealed = FuseMLKEM.encapsulate(kemName, seed);
+    assert.deepEqual(seed, new Uint8Array(64), "encapsulate clears the input seed");
+    assert.equal(sealed.ciphertext.length, FuseCrypto.KEM_CT_BYTES[FuseCrypto.KEM_IDS[kemName]]);
+    assert.equal(sealed.sharedSecret.length, 32);
+
+    // The PKCS#8 key from the fallback imports in WebCrypto and decapsulates the
+    // same shared secret. A v3 link made without WebCrypto therefore opens in a
+    // browser that has WebCrypto ML-KEM.
+    const parsedKey = FuseCrypto.parseKeyString(
+      "v3." + FuseCrypto.KEM_ALGORITHMS[FuseCrypto.KEM_IDS[kemName]].replace("ML-KEM-", "") + "." +
+      FuseCrypto.bufferToBase64Url(sealed.pkcs8),
+    );
+    assert.ok(parsedKey);
+    assert.deepEqual(new Uint8Array(FuseMLKEM.seedFromPkcs8(sealed.pkcs8)), expectedSeed);
+    const privateKey = await subtle.importKey(
+      "pkcs8",
+      FuseCrypto.base64UrlToBuffer(parsedKey.privateKey),
+      { name: kemName },
+      false,
+      ["decapsulateBits"],
+    );
+    const nativeSecret = new Uint8Array(await subtle.decapsulateBits({ name: kemName }, privateKey, sealed.ciphertext));
+    assert.deepEqual(nativeSecret, sealed.sharedSecret);
+    const decapSeed = expectedSeed.slice();
+    assert.deepEqual(new Uint8Array(FuseMLKEM.decapsulate(kemName, decapSeed, sealed.ciphertext)), sealed.sharedSecret);
+    assert.deepEqual(decapSeed, new Uint8Array(64), "decapsulate clears the input seed");
+  }
+});
+
 test("the ML-KEM fallback rejects a bad key or ciphertext size", () => {
   const seed = new Uint8Array(64);
   const isDataError = (pattern) => (err) => err.name === "DataError" && pattern.test(err.message);
 
+  assert.throws(() => FuseMLKEM.encapsulate("ML-KEM-768", new Uint8Array(63)), isDataError(/private key has the wrong size/));
+  assert.throws(() => FuseMLKEM.encapsulate("ML-KEM-512", seed), /Unsupported ML-KEM/);
   assert.throws(() => FuseMLKEM.seedFromPkcs8(new Uint8Array(0)), isDataError(/wrong size/));
   assert.throws(() => FuseMLKEM.seedFromPkcs8(new Uint8Array(63)), isDataError(/wrong size/));
   assert.throws(
     () => FuseMLKEM.decapsulate("ML-KEM-768", new Uint8Array(63), new Uint8Array(1088)),
     isDataError(/private key has the wrong size/),
   );
+  const badCiphertextSeed = seed.slice();
   assert.throws(
-    () => FuseMLKEM.decapsulate("ML-KEM-768", seed, new Uint8Array(1087)),
+    () => FuseMLKEM.decapsulate("ML-KEM-768", badCiphertextSeed, new Uint8Array(1087)),
     isDataError(/ciphertext has the wrong size/),
   );
+  assert.deepEqual(badCiphertextSeed, new Uint8Array(64), "decapsulate clears the seed when the ciphertext is bad");
   assert.throws(
-    () => FuseMLKEM.decapsulate("ML-KEM-1024", seed, new Uint8Array(1088)),
+    () => FuseMLKEM.decapsulate("ML-KEM-1024", seed.slice(), new Uint8Array(1088)),
     isDataError(/ciphertext has the wrong size/),
   );
-  assert.throws(() => FuseMLKEM.decapsulate("ML-KEM-512", seed, new Uint8Array(1088)), /Unsupported ML-KEM/);
+  assert.throws(() => FuseMLKEM.decapsulate("ML-KEM-512", seed.slice(), new Uint8Array(1088)), /Unsupported ML-KEM/);
   assert.equal(FuseMLKEM.supports("ML-KEM-768"), true);
   assert.equal(FuseMLKEM.supports("ML-KEM-512"), false);
 });

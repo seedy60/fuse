@@ -18,7 +18,9 @@ On browsers that have ML-KEM in WebCrypto, which is Chrome 156 and later and Edg
 
 Set `FUSE_KEM` to `ml-kem-1024` for the NIST category 5 parameter set. The default is `ml-kem-768`.
 
-Firefox 157 and WebKit 27.2 do not have ML-KEM in WebCrypto at the time of writing. The upload form checks the browser when the page loads, and says there that the file will use AES-256-GCM alone, so you know before the upload starts. The share screen repeats it.
+Firefox 157 and WebKit 27.2 do not have ML-KEM in WebCrypto at the time of writing. They still make v3 files: the page makes the key pair and encapsulates in JavaScript with the vendored `@noble/post-quantum` library, through the adapter in `public/ml-kem.js`. The v3 key format is the same, so links open in every browser.
+
+Only a browser with neither WebCrypto ML-KEM nor the vendored fallback uses AES-256-GCM alone. The upload form says so before the upload starts, and the share screen repeats it.
 
 Set `FUSE_KEM_REQUIRED=true` to refuse those browsers instead. The form then shows why it blocked the upload, with a link to the browser list above, and the upload never starts. The server cannot check this itself, because it never parses the file. It only tells the page what the setting is, so a browser with a changed client script can still send a v2 file.
 
