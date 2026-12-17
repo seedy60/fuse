@@ -1785,6 +1785,35 @@ app.post("/api/account/delete", requireAccount, withArgon2Concurrency(async (req
   res.json({ ok: true, message: "Account and all fuses deleted." });
 }));
 
+// Adds a content hash to local script URLs, so a new HTML page can never pair
+// with an old cached script (for example after an element is removed).
+const scriptVersionCache = new Map();
+function versionedScriptSrc(src) {
+  const rawSrc = src.split("?")[0];
+  if (!rawSrc || /^(?:[a-z][a-z0-9+.-]*:|\/)/i.test(rawSrc)) return src;
+  const clean = rawSrc.replace(/\\/g, "/");
+  if (clean.split("/").includes("..")) return src;
+  const filePath = path.join(__dirname, "public", clean);
+  try {
+    const stat = fs.statSync(filePath);
+    const key = `${filePath}:${stat.mtimeMs}:${stat.size}`;
+    let version = scriptVersionCache.get(key);
+    if (!version) {
+      version = crypto.createHash("sha256").update(fs.readFileSync(filePath)).digest("hex").slice(0, 12);
+      if (scriptVersionCache.size > 100) scriptVersionCache.clear();
+      scriptVersionCache.set(key, version);
+    }
+    return `${rawSrc}?v=${version}`;
+  } catch (_) {
+    return src;
+  }
+}
+function versionScriptTags(html) {
+  return html.replace(/<script\b([^>]*?)\bsrc="([^"]+)"([^>]*)>/gi, function (match, before, src, after) {
+    return `<script${before}src="${versionedScriptSrc(src)}"${after}>`;
+  });
+}
+
 // Serves an HTML page with a <base> tag injected so the page's relative asset
 // and API paths resolve correctly whether Fuse is mounted at the root ("/") or
 // a sub-path ("/fuse/"). The <base> is path-only, so it works on any host.
@@ -1795,7 +1824,8 @@ function sendHtml(res, filename) {
       console.error(`Failed to read ${filename}:`, err);
       return res.status(500).send("Page unavailable.");
     }
-    res.type("html").send(html.replace("<head>", `<head>\n  <base href="${BASE_PATH}/">`));
+    const withBase = html.replace("<head>", `<head>\n  <base href="${BASE_PATH}/">`);
+    res.type("html").send(versionScriptTags(withBase));
   });
 }
 
