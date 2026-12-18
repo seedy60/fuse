@@ -18,15 +18,15 @@ On browsers that have ML-KEM in WebCrypto, which is Chrome 156 and later and Edg
 
 Set `FUSE_KEM` to `ml-kem-1024` for the NIST category 5 parameter set. The default is `ml-kem-768`.
 
-Firefox 157 and WebKit 27.2 do not have ML-KEM in WebCrypto at the time of writing. They still make v3 files: the page makes the key pair and encapsulates in JavaScript with the vendored `@noble/post-quantum` library, through the adapter in `public/ml-kem.js`. The v3 key format is the same, so links open in every browser.
+Firefox 157 and WebKit 27.2 do not have ML-KEM in WebCrypto at the time of writing. They still make post-quantum files: the page makes the key pair and encapsulates in JavaScript with the vendored `@noble/post-quantum` library, through the adapter in `public/ml-kem.js`. The post-quantum key format is the same, so links open in every browser.
 
 Only a browser with neither WebCrypto ML-KEM nor the vendored fallback uses AES-256-GCM alone. The upload form says so before the upload starts, and the share screen repeats it.
 
-Set `FUSE_KEM_REQUIRED=true` to refuse those browsers instead. The form then shows why it blocked the upload, with a link to the browser list above, and the upload never starts. The server cannot check this itself, because it never parses the file. It only tells the page what the setting is, so a browser with a changed client script can still send a v2 file.
+Set `FUSE_KEM_REQUIRED=true` to refuse uploads without ML-KEM instead. The form shows why it blocked the upload, with a link to the browser list above, and the upload never starts. The server also checks the public header of every upload and rejects any file that is not a post-quantum file with the configured ML-KEM set. That check only reads format fields, not a key or file contents, so the server stays zero-knowledge. A browser with a changed script cannot bypass it.
 
-Downloads read the format from the file itself, so links made before this change, links made without ML-KEM, and links made with either parameter set all keep working. A browser without WebCrypto ML-KEM can open a v3 link too: the download page decapsulates the key with the vendored `@noble/post-quantum` library in `public/vendor/noble/`, through the adapter in `public/ml-kem.js`.
+Downloads read the format from the file itself, so links made prior to the use of ML-KEM, links made without ML-KEM, and links made with either parameter set all keep working. A browser without WebCrypto ML-KEM can open a post-quantum link too: the download page decapsulates the key with the vendored `@noble/post-quantum` library in `public/vendor/noble/`, through the adapter in `public/ml-kem.js`.
 
-The decryption key never crosses the network in a way that the server can read, and the server never has a copy of it.
+The decryption key never crosses the network in a way that the server can read, and the server never has a copy of it. During upload the browser also sends a one-way proof derived from the link key. The server stores only an HMAC of it and requires the proof before it reserves a download slot, so a fuse ID alone cannot use up the download limit.
 
 ## Features
 
@@ -121,8 +121,8 @@ All settings are read from `.env`.
 | --- | --- | --- |
 | `FUSE_PORT` | `3000` | Port for the Node.js server |
 | `FUSE_INSTANCE_NAME` | `Fuse` | Name shown in the header, page titles and footer |
-| `FUSE_KEM` | `ml-kem-768` | ML-KEM set for new uploads: `ml-kem-768` or `ml-kem-1024`. Browsers without WebCrypto ML-KEM use a plain AES-256 key instead |
-| `FUSE_KEM_REQUIRED` | `false` | `true` blocks an upload from a browser without WebCrypto ML-KEM, instead of using AES-256-GCM alone. The form shows the reason |
+| `FUSE_KEM` | `ml-kem-768` | ML-KEM set for new uploads: `ml-kem-768` or `ml-kem-1024`. Browsers without WebCrypto ML-KEM use the JavaScript fallback |
+| `FUSE_KEM_REQUIRED` | `false` | `true` requires post-quantum ML-KEM uploads. The page blocks browsers without ML-KEM, and the server checks the upload header and rejects pre-quantum files |
 | `FUSE_MAX_FILE_SIZE` | `524288000` | Largest upload in bytes (500 MB). Uploads stream in chunks, so they scale to this limit |
 | `FUSE_BASE_URL` | `http://localhost:3000` | Base URL used in share links |
 | `FUSE_BASE_PATH` | empty | Serve Fuse under a sub-path, for example `/fuse`. Empty serves at the domain root. Include the sub-path in `FUSE_BASE_URL` too |
@@ -142,15 +142,17 @@ All settings are read from `.env`.
 | `FUSE_ACCOUNT_NUMBER_DIGITS` | `20` | Digits in a generated account number, minimum 16 |
 | `FUSE_ACCOUNT_SESSION_TTL_MINUTES` | `30` | Lifetime of a login session |
 | `FUSE_ACCOUNT_REMEMBER_DAYS` | `30` | Days a "remember me" session lasts. `0` hides the option |
-| `FUSE_ACCOUNT_LOGIN_MAX_ATTEMPTS` | `10` | Wrong logins allowed per address in the window |
-| `FUSE_ACCOUNT_LOGIN_WINDOW_MINUTES` | `15` | Window for counting wrong logins |
-| `FUSE_ACCOUNT_LOGIN_BLOCK_MINUTES` | `30` | Block time after too many wrong logins |
-| `FUSE_ACCOUNT_LOGIN_MAX_CONCURRENT` | `4` | Account number checks that may run at once, across the whole server |
+| `FUSE_ACCOUNT_LOGIN_MAX_ATTEMPTS` | `10` | Login requests allowed per address in the window, including correct logins |
+| `FUSE_ACCOUNT_LOGIN_WINDOW_MINUTES` | `15` | Window for counting login requests |
+| `FUSE_ACCOUNT_LOGIN_BLOCK_MINUTES` | `30` | Block time after too many login requests |
+| `FUSE_ACCOUNT_LOGIN_MAX_CONCURRENT` | `4` | Argon2 checks that may run at once, across the whole server |
 | `FUSE_ACCOUNT_LOGIN_MAX_QUEUE` | `20` | Checks that may wait behind the cap before the server answers 503 |
-| `FUSE_PASSWORD_MAX_ATTEMPTS` | `5` | Wrong share passwords allowed per address in the window |
-| `FUSE_PASSWORD_FUSE_MAX_ATTEMPTS` | `0` | Wrong share passwords allowed for one fuse across all addresses. Off by default: anyone who holds the link could send them and lock the real recipient out. Set it above 0 for a weak password on a widely shared link |
-| `FUSE_PASSWORD_FUSE_WINDOW_MINUTES` | `60` | Window for counting wrong passwords for one fuse |
-| `FUSE_PASSWORD_FUSE_BLOCK_MINUTES` | `60` | Block time for a fuse's password gate after too many wrong passwords |
+| `FUSE_ACCOUNT_DELETE_MAX_ATTEMPTS` | `5` | Account deletion re-authentication attempts allowed per account and address in the window |
+| `FUSE_PASSWORD_MAX_ATTEMPTS` | `5` | Wrong share passwords allowed per address for one share link in the window |
+| `FUSE_PASSWORD_CHECK_MAX_ATTEMPTS` | `10` | Share-password checks allowed per address and share link in the window, including correct checks |
+| `FUSE_PASSWORD_FUSE_MAX_ATTEMPTS` | `5` | Wrong share passwords allowed for one share link across all addresses. The owner token can reset the lock. `0` disables the fuse-wide limit |
+| `FUSE_PASSWORD_FUSE_WINDOW_MINUTES` | `60` | Window for counting wrong passwords for one share link |
+| `FUSE_PASSWORD_FUSE_BLOCK_MINUTES` | `60` | Block time for a share link's password gate after too many wrong passwords |
 | `FUSE_MAX_TOTAL_STORAGE_BYTES` | `10737418240` | Bytes of stored uploads plus bytes actually received by chunked uploads in progress. A chunked upload counts twice while it is joined, because its chunks and the new file are both on disk. `0` removes the ceiling |
 | `FUSE_UPLOAD_MAX_REQUESTS` | `30` | Uploads and chunked upload starts allowed per address in the window |
 | `FUSE_UPLOAD_CHUNK_MAX_REQUESTS` | `300` | Chunk requests allowed per address in the window. The default grows to twice the largest chunk count of one upload when that is bigger |
@@ -197,13 +199,13 @@ The account area is at `/account`.
 5. Enter the account number on the same page to log in later.
 6. "Delete my account" wipes the account and blows all of its fuses. You have to type the account number to confirm.
 
-### Blow a fuse from anywhere
+### Blow a fuse or reset its password lock from anywhere
 
 1. Open the revoke URL, which is on the share screen.
 2. Paste the owner revoke token if it is not already in the link.
-3. Press Blow fuse now.
+3. Press Blow fuse now, or press Reset password lock to clear the password lockout.
 
-The route is `/revoke/:id`, and the token travels in the fragment.
+The route is `/revoke/:id`, and the token travels in the fragment. The reset route is `/api/fuse/:id/reset-password-lock`, and it also requires the owner token.
 
 ## Accessibility
 

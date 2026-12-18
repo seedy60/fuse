@@ -17,7 +17,7 @@
   <main id="main-content" tabindex="-1">
     <section aria-labelledby="revoke-heading">
       <h1 id="revoke-heading" tabindex="-1">Emergency revoke</h1>
-      <p class="tagline">Blow a fuse immediately if a link was shared by mistake.</p>
+      <p class="tagline">Blow a fuse immediately if a link was shared by mistake, or reset its password lock.</p>
 
       <form id="revoke-form" novalidate>
         <div class="field-group">
@@ -32,6 +32,8 @@
         </div>
 
         <button type="submit" id="revoke-btn">Blow fuse now</button>
+        <button type="button" id="reset-lock-btn">Reset password lock</button>
+        <p class="hint">The reset button clears wrong password blocks for this fuse. Only the owner token can do that.</p>
 
         <div id="revoke-error" role="alert"></div>
         <div id="revoke-success" role="status" aria-live="polite"></div>
@@ -44,6 +46,6 @@
   </footer>
 
   <script src="branding.js?v=da7d92a8e4c8"></script>
-  <script src="revoke.js?v=fb6e933939c4"></script>
+  <script src="revoke.js?v=d4f88e813f55"></script>
 </body>
 </html>

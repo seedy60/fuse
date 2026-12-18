@@ -433,6 +433,11 @@
   }
 
   async function decryptWhole(bytes, header, key) {
+    if (bytes.length - header.headerSize < TAG_BYTES) {
+      const err = new Error("Encrypted file has no data record.");
+      err.name = "DataError";
+      throw err;
+    }
     const recordSize = header.chunkSize + TAG_BYTES;
     const parts = [];
     let offset = header.headerSize;
@@ -574,6 +579,13 @@
     return subtle.importKey("raw", base64UrlToBuffer(base64Url), { name: "AES-GCM" }, true, ["encrypt", "decrypt"]);
   }
 
+  // Proof that the caller has the link key, without sending the key. The server
+  // stores only an HMAC of this value and checks it before reserving a download.
+  async function downloadProof(keyString) {
+    const digest = await subtle.digest("SHA-256", textEncoder.encode("fuse-download-key-v1:" + keyString));
+    return bufferToBase64Url(digest);
+  }
+
   // From the account number, derive (entirely in the browser) the login
   // authenticator sent to the server and the vault key that never leaves it.
   // PBKDF2 slows any offline attack on a captured authenticator; HKDF with
@@ -619,6 +631,7 @@
     parseKeyString, supportsKem, supportsKemDownload, createV3File, createV2File, createFileEnvelope, deriveDemKey,
     encryptChunk, decryptChunk, decryptLegacyBlob,
     decryptBufferToBlob, decryptStream, decryptStreamToBlob,
+    downloadProof,
     generateAccountNumber, deriveAccountKeys, importVaultKey,
     encryptVaultEntry, decryptVaultEntry,
   };

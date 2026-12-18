@@ -345,52 +345,87 @@ test("loading db.js drops the unused claim code columns", () => {
   }
 });
 
-test("a share password is not locked out for good unless the operator asks", async () => {
-  // Five wrong passwords from each of six addresses clears the per-address
-  // window, so after that only a fuse-wide counter could stop the real recipient.
-  async function wrongGuesses(base, fuseId) {
-    for (let address = 1; address <= 6; address += 1) {
-      for (let attempt = 0; attempt < 5; attempt += 1) {
-        const response = await fetch(base + "/api/fuse/" + fuseId + "/download", {
-          method: "POST",
-          headers: { "Content-Type": "application/json", "X-Forwarded-For": "10.0.0." + address },
-          body: JSON.stringify({ password: "wrong" }),
-        });
-        await response.arrayBuffer();
-      }
-    }
-  }
+test("wrong share passwords block only the address that sent them", async () => {
+  await withServer(async ({ base }) => {
+    const form = new FormData();
+    form.append("file", new Blob([Buffer.alloc(1000, 0x44)]), "guarded.bin");
+    form.append("password", "secret");
+    const uploaded = await fetch(base + "/api/upload", { method: "POST", body: form });
+    assert.equal(uploaded.status, 200);
+    const fuse = await uploaded.json();
 
-  async function withPasswordFuse(run, extraEnv) {
-    await withServer(async ({ base }) => {
-      const form = new FormData();
-      form.append("file", new Blob([Buffer.alloc(1000, 0x44)]), "guarded.bin");
-      form.append("password", "secret");
-      const uploaded = await fetch(base + "/api/upload", { method: "POST", body: form });
-      assert.equal(uploaded.status, 200);
-      const fuse = await uploaded.json();
-
-      await wrongGuesses(base, fuse.id);
-      const correct = await fetch(base + "/api/fuse/" + fuse.id + "/download", {
+    const guess = async (address, password) => {
+      const response = await fetch(base + "/api/fuse/" + fuse.id + "/download", {
         method: "POST",
-        headers: { "Content-Type": "application/json", "X-Forwarded-For": "10.0.0.99" },
-        body: JSON.stringify({ password: "secret" }),
+        headers: { "Content-Type": "application/json", "X-Forwarded-For": address },
+        body: JSON.stringify({ password }),
       });
-      await correct.arrayBuffer();
-      return run(correct, fuse.id);
-    }, Object.assign({ FUSE_TRUST_PROXY: "loopback" }, extraEnv));
-  }
+      await response.arrayBuffer();
+      return response.status;
+    };
 
-  // Default: the counter is off, so the real recipient can still download.
-  await withPasswordFuse((correct) => {
-    assert.equal(correct.status, 200, "the default must not lock the real recipient out");
-  });
+    // One address reaches its own limit and is blocked, even with the right
+    // password.
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      assert.equal(await guess("10.0.0.1", "wrong"), 403);
+    }
+    assert.equal(await guess("10.0.0.1", "secret"), 429);
 
-  // Opt-in: the fuse-wide counter blocks a weak password, and the real recipient
-  // with it. That trade is why it is off by default.
-  await withPasswordFuse((correct) => {
-    assert.equal(correct.status, 429);
-  }, { FUSE_PASSWORD_FUSE_MAX_ATTEMPTS: "10" });
+    // With the fuse-wide limit off, another recipient is not blocked.
+    assert.equal(await guess("10.0.0.99", "secret"), 200);
+  }, { FUSE_TRUST_PROXY: "loopback", FUSE_PASSWORD_FUSE_MAX_ATTEMPTS: "0" });
+});
+
+test("the default fuse-wide password lock needs the owner token to reset", async () => {
+  await withServer(async ({ base }) => {
+    const form = new FormData();
+    form.append("file", new Blob([Buffer.alloc(1000, 0x44)]), "guarded.bin");
+    form.append("password", "secret");
+    const uploaded = await fetch(base + "/api/upload", { method: "POST", body: form });
+    assert.equal(uploaded.status, 200);
+    const fuse = await uploaded.json();
+
+    const guess = async (address, password) => {
+      const response = await fetch(base + "/api/fuse/" + fuse.id + "/download", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-Forwarded-For": address },
+        body: JSON.stringify({ password }),
+      });
+      await response.arrayBuffer();
+      return response.status;
+    };
+    const reset = async (body) => {
+      const response = await fetch(base + "/api/fuse/" + fuse.id + "/reset-password-lock", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      await response.arrayBuffer();
+      return response.status;
+    };
+
+    // Four wrong guesses across four addresses do not lock yet.
+    for (let address = 1; address <= 4; address += 1) {
+      assert.equal(await guess("10.0.0." + address, "wrong"), 403);
+    }
+
+    // A correct password still works, but it must not reset the fuse-wide count.
+    assert.equal(await guess("10.0.0.99", "secret"), 200);
+
+    // The fifth wrong guess locks the share for every address by default.
+    assert.equal(await guess("10.0.0.5", "wrong"), 403);
+    assert.equal(await guess("10.0.0.99", "secret"), 429);
+    assert.equal(await guess("10.0.0.100", "secret"), 429);
+
+    // The reset route refuses a missing or wrong owner token.
+    assert.equal(await reset({}), 401);
+    assert.equal(await reset({ ownerToken: "wrong-token" }), 403);
+    assert.equal(await guess("10.0.0.100", "secret"), 429);
+
+    // Only the owner token clears the lock.
+    assert.equal(await reset({ ownerToken: fuse.ownerToken }), 200);
+    assert.equal(await guess("10.0.0.100", "secret"), 200);
+  }, { FUSE_TRUST_PROXY: "loopback" });
 });
 
 test("deleting an account during a download leaves no ciphertext behind", async () => {
@@ -404,8 +439,9 @@ test("deleting an account during a download leaves no ciphertext behind", async 
     assert.equal(create.status, 200);
     const { sessionToken } = await create.json();
 
+    const FILE_SIZE = 8000000;
     const form = new FormData();
-    form.append("file", new Blob([Buffer.alloc(900000, 0x43)]), "big.bin");
+    form.append("file", new Blob([Buffer.alloc(FILE_SIZE, 0x43)]), "big.bin");
     const uploaded = await fetch(base + "/api/upload", {
       method: "POST",
       headers: { Authorization: "Bearer " + sessionToken },
@@ -429,7 +465,8 @@ test("deleting an account during a download leaves no ciphertext behind", async 
     const first = await reader.read();
     assert.ok(first.value && first.value.byteLength > 0, "the download must have started");
 
-    // Delete the account while that response is still open.
+    // Delete the account while that response is still open. Deletion must stop
+    // the active response, not let the rest of the file flow out.
     const deleted = await fetch(base + "/api/account/delete", {
       method: "POST",
       headers: { "Content-Type": "application/json", Authorization: "Bearer " + sessionToken },
@@ -437,8 +474,25 @@ test("deleting an account during a download leaves no ciphertext behind", async 
     });
     assert.equal(deleted.status, 200);
 
-    // Once the response closes, no ciphertext may stay on disk with no row.
-    await reader.cancel();
+    let received = first.value.byteLength;
+    let stopped = false;
+    for (let attempt = 0; attempt < 5000; attempt += 1) {
+      try {
+        const part = await reader.read();
+        if (part.done) {
+          stopped = true;
+          break;
+        }
+        received += part.value.byteLength;
+      } catch (_) {
+        stopped = true;
+        break;
+      }
+    }
+    assert.ok(stopped, "account deletion must end the active download");
+    assert.ok(received < FILE_SIZE, "account deletion must stop the remaining bytes, got " + received);
+
+    // No ciphertext may stay on disk with no row.
     let remaining = storedFiles();
     for (let attempt = 0; attempt < 40 && remaining.length; attempt += 1) {
       await new Promise((resolve) => setTimeout(resolve, 50));
@@ -451,7 +505,7 @@ test("deleting an account during a download leaves no ciphertext behind", async 
     const rows = db.prepare("SELECT COUNT(*) AS n FROM fuses").get().n;
     db.close();
     assert.equal(rows, 0, "the fuse row must go with its file");
-  });
+  }, { FUSE_MAX_FILE_SIZE: "10000000", FUSE_MAX_TOTAL_STORAGE_BYTES: "12000000" });
 });
 
 test("/api/account/delete sheds requests when the Argon2 cap is full", async () => {
@@ -710,6 +764,31 @@ test("FUSE_KEM=ml-kem-1024 advertises and accepts the larger set", async () => {
     const stored = await downloadRaw(base, uploaded.body.id, {});
     const clear = await FuseCrypto.decryptBufferToBlob(stored.bytes, envelope.keyString);
     assert.deepEqual(Buffer.from(await clear.arrayBuffer()), plaintext);
+
+    // With ML-KEM required, the server checks the upload header itself, so a
+    // changed browser script cannot send a v2 file or another KEM set.
+    const v2 = await FuseCrypto.createV2File(8192);
+    const v2Record = await FuseCrypto.encryptChunk(v2.key, v2.noncePrefix, 0, true, plaintext.subarray(0, 8192));
+    const v2Upload = await uploadRaw(base, Buffer.concat([Buffer.from(v2.header), Buffer.from(v2Record)]));
+    assert.equal(v2Upload.status, 400, JSON.stringify(v2Upload.body));
+    assert.match(v2Upload.body.error, /requires ML-KEM/);
+
+    const malformed = await uploadRaw(base, Buffer.alloc(2000, 0x42));
+    assert.equal(malformed.status, 400, JSON.stringify(malformed.body));
+    assert.match(malformed.body.error, /requires ML-KEM/);
+
+    const wrongSet = await sealFile("ML-KEM-768", plaintext, 8192);
+    const wrongSetUpload = await uploadRaw(base, wrongSet.blob);
+    assert.equal(wrongSetUpload.status, 400, JSON.stringify(wrongSetUpload.body));
+    assert.match(wrongSetUpload.body.error, /ML-KEM-1024/);
+
+    // The chunked upload path checks the joined header too.
+    const started = await startSession(base, 2000);
+    assert.equal(started.status, 200, JSON.stringify(started.body));
+    assert.equal((await sendChunk(base, started.body.uploadId, 0, 1, 2000, 2000)).status, 200);
+    const completed = await completeSession(base, started.body.uploadId, 1, 2000);
+    assert.equal(completed.status, 400, JSON.stringify(completed.body));
+    assert.match(completed.body.error, /requires ML-KEM/);
   }, { FUSE_KEM: "ml-kem-1024", FUSE_KEM_REQUIRED: "true" });
 });
 
@@ -735,17 +814,16 @@ test("an unknown FUSE_KEM stops the server", () => {
   }
 });
 
-// Regression check for security-audit6.md: a blow that a stalled download defers
-// must not drop the fuse's bytes from the storage budget. The row stays until the
-// file is gone, so the sum must count it; otherwise another upload passes the
-// ceiling while the ciphertext is still on disk.
+// Regression check for security-audit6.md: auto-cleanup after the last allowed
+// download slot must still defer the unlink while that response holds the file,
+// and the row must count against the storage budget until the response closes.
 test("a fuse whose file waits for a stalled download still counts against the budget", async () => {
   await withServer(async ({ base, workDir }) => {
     const uploadsDir = path.join(workDir, "uploads");
     const storedFiles = () => fs.readdirSync(uploadsDir).filter((name) => !name.startsWith("."));
 
     // Two files leave 100 000 bytes of the 2 000 000-byte budget free.
-    const held = await uploadFile(base, 950000);
+    const held = await uploadFile(base, 950000, { maxDownloads: "1" });
     assert.equal(held.status, 200, JSON.stringify(held.body));
     const live = await uploadFile(base, 950000);
     assert.equal(live.status, 200, JSON.stringify(live.body));
@@ -761,14 +839,16 @@ test("a fuse whose file waits for a stalled download still counts against the bu
     const first = await reader.read();
     assert.ok(first.value && first.value.byteLength > 0, "the download must have started");
 
-    // Revoke it: the row turns blown, but the file stays while the response holds it.
-    const revoked = await fetch(base + "/api/fuse/" + held.body.id + "/revoke", {
+    // A second request sees the limit reached and triggers auto-cleanup. The
+    // fuse turns blown, but the file stays while the open response holds it.
+    const exhausted = await fetch(base + "/api/fuse/" + held.body.id + "/download", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ ownerToken: held.body.ownerToken }),
+      body: "{}",
     });
-    assert.equal(revoked.status, 200);
-    assert.equal(storedFiles().length, 2, "the revoked file must stay on disk for the open response");
+    await exhausted.arrayBuffer();
+    assert.equal(exhausted.status, 410);
+    assert.equal(storedFiles().length, 2, "the exhausted file must stay on disk for the open response");
 
     // 1 900 000 bytes are on the shared disk, so this body cannot fit.
     const overflow = await uploadFile(base, 200000);
@@ -781,7 +861,7 @@ test("a fuse whose file waits for a stalled download still counts against the bu
       await new Promise((resolve) => setTimeout(resolve, 50));
       remaining = storedFiles();
     }
-    assert.equal(remaining.length, 1, "the revoked file must be removed after the response closes");
+    assert.equal(remaining.length, 1, "the exhausted file must be removed after the response closes");
 
     const fits = await uploadFile(base, 200000);
     assert.equal(fits.status, 200, "the accounting must clear when the file is gone: " + JSON.stringify(fits.body));
@@ -1349,4 +1429,398 @@ test("a busy argon2 pool does not count as a wrong password", async () => {
     const accepted = await download(base, fuse.id, { password: "secret" });
     assert.equal(accepted.status, 200, "the 503s must not block this address");
   }, { FUSE_ACCOUNT_LOGIN_MAX_CONCURRENT: "1", FUSE_ACCOUNT_LOGIN_MAX_QUEUE: "1" });
+});
+
+// Regression checks for the final audit findings. Each check exercises one
+// fixed behavior against the real server copy.
+
+test("account deletion re-authentication is limited before the argon2 pool", async () => {
+  await withServer(async ({ base }) => {
+    const authenticator = "A" + crypto.randomBytes(32).toString("base64url").slice(0, 42);
+    const wrong = "B" + crypto.randomBytes(32).toString("base64url").slice(0, 42);
+    const created = await fetch(base + "/api/account/create", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ authenticator }),
+    });
+    assert.equal(created.status, 200);
+    const { sessionToken } = await created.json();
+
+    const attemptDelete = async (value) => {
+      const response = await fetch(base + "/api/account/delete", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: "Bearer " + sessionToken },
+        body: JSON.stringify({ authenticator: value }),
+      });
+      await response.arrayBuffer();
+      return response.status;
+    };
+
+    // One wrong attempt reaches the limit.
+    assert.equal(await attemptDelete(wrong), 403);
+
+    // Fill the single Argon2 slot and its one queue place.
+    const fillers = [0x61, 0x62].map(async function (fillByte) {
+      const form = new FormData();
+      form.append("file", new Blob([Buffer.alloc(1000, fillByte)]), "fill.bin");
+      form.append("password", "secret");
+      const response = await fetch(base + "/api/upload", { method: "POST", body: form });
+      await response.arrayBuffer();
+      return response.status;
+    });
+    await wait(30);
+
+    // The blocked request must be refused before it tries for a slot, so it is
+    // a 429 and not a 503 from the full pool.
+    assert.equal(await attemptDelete(authenticator), 429);
+    assert.deepEqual(await Promise.all(fillers), [200, 200]);
+
+    // The account was not deleted by the blocked request.
+    const login = await fetch(base + "/api/account/login", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ authenticator }),
+    });
+    assert.equal(login.status, 200);
+    await login.arrayBuffer();
+  }, { FUSE_ACCOUNT_DELETE_MAX_ATTEMPTS: "1", FUSE_ACCOUNT_LOGIN_MAX_CONCURRENT: "1", FUSE_ACCOUNT_LOGIN_MAX_QUEUE: "1" });
+});
+
+test("successful account logins are rate limited", async () => {
+  await withServer(async ({ base }) => {
+    const authenticator = "A" + crypto.randomBytes(32).toString("base64url").slice(0, 42);
+    const created = await fetch(base + "/api/account/create", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ authenticator }),
+    });
+    assert.equal(created.status, 200);
+    await created.arrayBuffer();
+
+    const login = async () => {
+      const response = await fetch(base + "/api/account/login", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ authenticator }),
+      });
+      await response.arrayBuffer();
+      return response.status;
+    };
+
+    // Three successful logins use the allowance; the fourth is blocked even
+    // though the account number is correct.
+    assert.equal(await login(), 200);
+    assert.equal(await login(), 200);
+    assert.equal(await login(), 200);
+    assert.equal(await login(), 429);
+  }, { FUSE_ACCOUNT_LOGIN_MAX_ATTEMPTS: "3" });
+});
+
+test("blocked and malformed logins are refused before the argon2 pool", async () => {
+  await withServer(async ({ base }) => {
+    const authenticator = "A" + crypto.randomBytes(32).toString("base64url").slice(0, 42);
+    const created = await fetch(base + "/api/account/create", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ authenticator }),
+    });
+    assert.equal(created.status, 200);
+    await created.arrayBuffer();
+
+    const postLogin = async (address, value) => {
+      const response = await fetch(base + "/api/account/login", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-Forwarded-For": address },
+        body: JSON.stringify({ authenticator: value }),
+      });
+      await response.arrayBuffer();
+      return response.status;
+    };
+
+    // A malformed authenticator is refused without a slot and blocks that
+    // address (the limit is one attempt here).
+    assert.equal(await postLogin("10.0.0.1", "not-valid"), 400);
+
+    // Fill the single Argon2 slot and its one queue place.
+    const fillers = [0x63, 0x64].map(async function (fillByte) {
+      const form = new FormData();
+      form.append("file", new Blob([Buffer.alloc(1000, fillByte)]), "fill.bin");
+      form.append("password", "secret");
+      const response = await fetch(base + "/api/upload", { method: "POST", body: form });
+      await response.arrayBuffer();
+      return response.status;
+    });
+    await wait(30);
+
+    assert.equal(await postLogin("10.0.0.1", authenticator), 429, "blocked login must not take a slot or queue place");
+    assert.equal(await postLogin("10.0.0.2", "still-invalid"), 400, "malformed login must not take a slot or queue place");
+    assert.deepEqual(await Promise.all(fillers), [200, 200]);
+  }, {
+    FUSE_TRUST_PROXY: "loopback",
+    FUSE_ACCOUNT_LOGIN_MAX_ATTEMPTS: "1",
+    FUSE_ACCOUNT_LOGIN_MAX_CONCURRENT: "1",
+    FUSE_ACCOUNT_LOGIN_MAX_QUEUE: "1",
+  });
+});
+
+test("successful share-password checks are rate limited", async () => {
+  await withServer(async ({ base }) => {
+    const form = new FormData();
+    form.append("file", new Blob([Buffer.alloc(1000, 0x65)]), "limited.bin");
+    form.append("password", "secret");
+    const uploaded = await fetch(base + "/api/upload", { method: "POST", body: form });
+    assert.equal(uploaded.status, 200);
+    const fuse = await uploaded.json();
+
+    const guess = async () => {
+      const response = await fetch(base + "/api/fuse/" + fuse.id + "/download", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ password: "secret" }),
+      });
+      await response.arrayBuffer();
+      return response.status;
+    };
+
+    // Two correct checks are allowed; the third is blocked even with the
+    // right password.
+    assert.equal(await guess(), 200);
+    assert.equal(await guess(), 200);
+    assert.equal(await guess(), 429);
+  }, { FUSE_PASSWORD_CHECK_MAX_ATTEMPTS: "2", FUSE_PASSWORD_FUSE_MAX_ATTEMPTS: "0" });
+});
+
+test("a correct share password does not clear earlier wrong guesses", async () => {
+  await withServer(async ({ base }) => {
+    const form = new FormData();
+    form.append("file", new Blob([Buffer.alloc(1000, 0x66)]), "kept.bin");
+    form.append("password", "secret");
+    const uploaded = await fetch(base + "/api/upload", { method: "POST", body: form });
+    assert.equal(uploaded.status, 200);
+    const fuse = await uploaded.json();
+
+    const guess = async (password) => {
+      const response = await fetch(base + "/api/fuse/" + fuse.id + "/download", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ password }),
+      });
+      await response.arrayBuffer();
+      return response.status;
+    };
+
+    assert.equal(await guess("wrong"), 403);
+    assert.equal(await guess("secret"), 200, "the correct password still works once");
+    assert.equal(await guess("wrong"), 403);
+    assert.equal(await guess("wrong"), 403);
+    // The success cancelled only its own failure reservation; the earlier
+    // wrong guess still counts, so this attempt is now blocked.
+    assert.equal(await guess("wrong"), 429);
+  }, {
+    FUSE_PASSWORD_MAX_ATTEMPTS: "3",
+    FUSE_PASSWORD_CHECK_MAX_ATTEMPTS: "10",
+    FUSE_PASSWORD_FUSE_MAX_ATTEMPTS: "0",
+  });
+});
+
+test("owner revoke stops an in-flight download stream", async () => {
+  const FILE_SIZE = 8000000;
+  await withServer(async ({ base, workDir }) => {
+    const uploadsDir = path.join(workDir, "uploads");
+    const storedFiles = () => fs.readdirSync(uploadsDir).filter((name) => !name.startsWith("."));
+    const uploaded = await uploadFile(base, FILE_SIZE);
+    assert.equal(uploaded.status, 200, JSON.stringify(uploaded.body));
+
+    const response = await fetch(base + "/api/fuse/" + uploaded.body.id + "/download", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: "{}",
+    });
+    assert.equal(response.status, 200);
+    const reader = response.body.getReader();
+    const first = await reader.read();
+    assert.ok(first.value && first.value.byteLength > 0, "the download must have started");
+
+    const revoked = await fetch(base + "/api/fuse/" + uploaded.body.id + "/revoke", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ ownerToken: uploaded.body.ownerToken }),
+    });
+    assert.equal(revoked.status, 200);
+
+    let received = first.value.byteLength;
+    let stopped = false;
+    for (let attempt = 0; attempt < 5000; attempt += 1) {
+      try {
+        const part = await reader.read();
+        if (part.done) {
+          stopped = true;
+          break;
+        }
+        received += part.value.byteLength;
+      } catch (_) {
+        stopped = true;
+        break;
+      }
+    }
+    assert.ok(stopped, "revocation must end the active download");
+    assert.ok(received < FILE_SIZE, "revocation must stop the remaining bytes, got " + received);
+
+    let remaining = storedFiles();
+    for (let attempt = 0; attempt < 40 && remaining.length; attempt += 1) {
+      await wait(50);
+      remaining = storedFiles();
+    }
+    assert.deepEqual(remaining, [], "the revoked ciphertext must be removed");
+  }, { FUSE_MAX_FILE_SIZE: "10000000", FUSE_MAX_TOTAL_STORAGE_BYTES: "12000000" });
+});
+
+test("a download aborted during password checking reserves no slot and leaves no leak", async () => {
+  await withServer(async ({ base, workDir }) => {
+    const uploadsDir = path.join(workDir, "uploads");
+    const storedFiles = () => fs.readdirSync(uploadsDir).filter((name) => !name.startsWith("."));
+    const form = new FormData();
+    form.append("file", new Blob([Buffer.alloc(1000, 0x67)]), "aborted.bin");
+    form.append("password", "secret");
+    const uploaded = await fetch(base + "/api/upload", { method: "POST", body: form });
+    assert.equal(uploaded.status, 200);
+    const fuse = await uploaded.json();
+
+    const body = JSON.stringify({ password: "secret" });
+    await new Promise((resolve) => {
+      const request = http.request({
+        hostname: new URL(base).hostname,
+        port: Number(new URL(base).port),
+        path: "/api/fuse/" + fuse.id + "/download",
+        method: "POST",
+        headers: { "Content-Type": "application/json", "Content-Length": Buffer.byteLength(body) },
+      }, (response) => response.resume());
+      request.on("error", function () {});
+      request.end(body, () => {
+        setTimeout(() => {
+          request.destroy();
+          resolve();
+        }, 20);
+      });
+    });
+
+    // Let the server finish the argon2 check that was already running.
+    await wait(2000);
+
+    const info = await fetch(base + "/api/fuse/" + fuse.id);
+    assert.equal(info.status, 200, "the fuse must still be live");
+    const details = await info.json();
+    assert.equal(details.downloadCount, 0, "the aborted request must not consume a download slot");
+
+    // A leaked in-flight entry would block cleanup and leave the file behind.
+    const revoked = await fetch(base + "/api/fuse/" + fuse.id + "/revoke", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ ownerToken: fuse.ownerToken }),
+    });
+    assert.equal(revoked.status, 200);
+    let remaining = storedFiles();
+    for (let attempt = 0; attempt < 40 && remaining.length; attempt += 1) {
+      await wait(50);
+      remaining = storedFiles();
+    }
+    assert.deepEqual(remaining, [], "the aborted download must not block fuse cleanup");
+  });
+});
+
+test("closing a download response destroys the read stream", async () => {
+  const FILE_SIZE = 8000000;
+  await withServer(async ({ base, workDir }) => {
+    const uploadsDir = path.join(workDir, "uploads");
+    const storedFiles = () => fs.readdirSync(uploadsDir).filter((name) => !name.startsWith("."));
+    const uploaded = await uploadFile(base, FILE_SIZE);
+    assert.equal(uploaded.status, 200, JSON.stringify(uploaded.body));
+
+    const response = await fetch(base + "/api/fuse/" + uploaded.body.id + "/download", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: "{}",
+    });
+    assert.equal(response.status, 200);
+    const reader = response.body.getReader();
+    const first = await reader.read();
+    assert.ok(first.value && first.value.byteLength > 0, "the download must have started");
+    await reader.cancel();
+    await wait(300);
+
+    const revoked = await fetch(base + "/api/fuse/" + uploaded.body.id + "/revoke", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ ownerToken: uploaded.body.ownerToken }),
+    });
+    assert.equal(revoked.status, 200);
+    let remaining = storedFiles();
+    for (let attempt = 0; attempt < 40 && remaining.length; attempt += 1) {
+      await wait(50);
+      remaining = storedFiles();
+    }
+    assert.deepEqual(remaining, [], "the file must be removed after the aborted response closes");
+  }, { FUSE_MAX_FILE_SIZE: "10000000", FUSE_MAX_TOTAL_STORAGE_BYTES: "12000000" });
+});
+
+test("a download slot requires proof of the link key", async () => {
+  await withServer(async ({ base }) => {
+    const plaintext = crypto.randomBytes(4096);
+    const { envelope, blob } = await sealFile("ML-KEM-768", plaintext, 8192);
+    const proof = await FuseCrypto.downloadProof(envelope.keyString);
+
+    const invalid = await uploadRaw(base, blob, { downloadProof: "short" });
+    assert.equal(invalid.status, 400, JSON.stringify(invalid.body));
+
+    const uploaded = await uploadRaw(base, blob, { downloadProof: proof });
+    assert.equal(uploaded.status, 200, JSON.stringify(uploaded.body));
+
+    const requestDownload = (headers) => fetch(base + "/api/fuse/" + uploaded.body.id + "/download", {
+      method: "POST",
+      headers: Object.assign({ "Content-Type": "application/json" }, headers || {}),
+      body: "{}",
+    });
+
+    const noProof = await requestDownload({});
+    assert.equal(noProof.status, 403);
+    await noProof.arrayBuffer();
+
+    const wrongProof = await requestDownload({ "X-Fuse-Proof": await FuseCrypto.downloadProof(envelope.keyString + "-wrong") });
+    assert.equal(wrongProof.status, 403);
+    await wrongProof.arrayBuffer();
+
+    const info = await fetch(base + "/api/fuse/" + uploaded.body.id).then((r) => r.json());
+    assert.equal(info.downloadCount, 0, "a missing or wrong proof must not reserve a slot");
+
+    const good = await requestDownload({ "X-Fuse-Proof": proof });
+    assert.equal(good.status, 200);
+    const stored = new Uint8Array(await good.arrayBuffer());
+    const clear = await FuseCrypto.decryptBufferToBlob(stored, envelope.keyString);
+    assert.deepEqual(Buffer.from(await clear.arrayBuffer()), plaintext);
+  });
+});
+
+test("a header-only encrypted file is refused", async () => {
+  const v2 = await FuseCrypto.createV2File(1024);
+  await assert.rejects(() => FuseCrypto.decryptBufferToBlob(v2.header, v2.keyString), /no data record/i);
+  await assert.rejects(
+    () => FuseCrypto.decryptBufferToBlob(Buffer.concat([Buffer.from(v2.header), Buffer.alloc(10)]), v2.keyString),
+    /no data record/i,
+  );
+
+  const v3 = await FuseCrypto.createV3File(1024, "ML-KEM-768");
+  await assert.rejects(() => FuseCrypto.decryptBufferToBlob(v3.header, v3.keyString), /no data record/i);
+});
+
+test("the client keeps logout alive and sends the download proof", async () => {
+  const accountJs = fs.readFileSync(path.join(ROOT, "public", "account.js"), "utf8");
+  assert.match(accountJs, /keepalive:\s*true/);
+  const appJs = fs.readFileSync(path.join(ROOT, "public", "app.js"), "utf8");
+  assert.match(appJs, /FuseCrypto\.downloadProof/);
+  assert.match(appJs, /X-Fuse-Proof/);
+
+  const first = await FuseCrypto.downloadProof("v2.example-key");
+  const second = await FuseCrypto.downloadProof("v2.another-key");
+  assert.match(first, /^[A-Za-z0-9_-]{43}$/);
+  assert.notEqual(first, second);
 });

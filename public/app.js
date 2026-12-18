@@ -463,6 +463,7 @@
         expiresAt,
         maxDownloads: maxDownloadsValue > 0 ? String(maxDownloadsValue) : "",
         password: passwordField.value || "",
+        downloadProof: await FuseCrypto.downloadProof(envelope.keyString),
       };
 
       // 3. Encrypt and upload chunk-by-chunk so the whole file is never buffered.
@@ -493,6 +494,9 @@
     }
     if (uploadOptions.password) {
       formData.append("password", uploadOptions.password);
+    }
+    if (uploadOptions.downloadProof) {
+      formData.append("downloadProof", uploadOptions.downloadProof);
     }
   }
 
@@ -1079,10 +1083,11 @@
     try {
       const payload = {};
       if (password) payload.password = password;
+      const proof = await FuseCrypto.downloadProof(keyString);
 
       const resp = await fetch("api/fuse/" + encodeURIComponent(fuseId) + "/download", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", "X-Fuse-Proof": proof },
         body: JSON.stringify(payload),
       });
 

@@ -20,29 +20,36 @@ const INSTANCE_NAME = process.env.FUSE_INSTANCE_NAME || "Fuse";
 // ML-KEM parameter set for new uploads. The browser does the encapsulation and
 // keeps the private key in the share link, so the server only advertises this.
 const KEM_ALGORITHM = parseKemAlgorithm(process.env.FUSE_KEM);
+const KEM_ID_BY_ALGORITHM = { "ML-KEM-768": 1, "ML-KEM-1024": 2 };
+const KEM_CIPHERTEXT_BYTES = { 1: 1088, 2: 1568 };
+// The v3 header starts with "FUSE", a version byte, a chunk size, the KEM id
+// and the ciphertext length. These fields are public format data, not key
+// material, so the server can check them and still stay zero-knowledge.
+const ENCRYPTED_HEADER_PREFIX_BYTES = 20;
+const ENCRYPTED_MIN_CHUNK_SIZE = 1024;
+const ENCRYPTED_MAX_CHUNK_SIZE = 16 * 1024 * 1024;
+const ENCRYPTED_TAG_BYTES = 16;
 // When true, the upload page refuses to start an upload in a browser without
-// WebCrypto ML-KEM, instead of falling back to AES-256-GCM alone. The client
-// enforces it: the server cannot tell a v3 file from a v2 one.
+// ML-KEM, and the server rejects any upload whose header is not a v3 file with
+// the configured ML-KEM set. A changed browser script cannot bypass that check.
 const KEM_REQUIRED = parseBoolean(process.env.FUSE_KEM_REQUIRED, false);
 const BASE_PATH = normalizeBasePath(process.env.FUSE_BASE_PATH);
 const UPLOAD_DIR = process.env.FUSE_UPLOAD_DIR || path.join(__dirname, "uploads");
 const CHUNK_UPLOAD_DIR = path.join(UPLOAD_DIR, ".chunks");
 const CLEANUP_INTERVAL = (parseInt(process.env.FUSE_CLEANUP_INTERVAL, 10) || 10) * 60 * 1000;
 const TOKEN_PEPPER = process.env.FUSE_TOKEN_PEPPER || "";
-// A password check is a 64 MiB argon2id verification, so wrong passwords get a
-// per-address window and block time. The server-wide argon2 pool is the
-// ceiling. The fuse-wide counter below is off by default, because anyone who
-// holds the link could use it to lock the real recipient out.
+// A password check is a 64 MiB argon2id verification. Wrong passwords get a
+// per-address limit and a fuse-wide limit. The fuse-wide lock stops guessing
+// across many addresses, and only the owner's token can reset it early.
 const PASSWORD_WINDOW_MS = 15 * 60 * 1000;
 const PASSWORD_BLOCK_MS = 30 * 60 * 1000;
 const PASSWORD_MAX_ATTEMPTS = parseNonNegativeInteger(process.env.FUSE_PASSWORD_MAX_ATTEMPTS, 5) || 5;
-// A share password is chosen by the uploader, so it can be weak. A counter for
-// the fuse across all addresses narrows that, but it hands the link holder a
-// lockout: wrong guesses are free. It is opt-in, and off unless an operator sets
-// it above 0 for a weak password on a widely shared link.
-const PASSWORD_FUSE_MAX_ATTEMPTS = parseNonNegativeInteger(process.env.FUSE_PASSWORD_FUSE_MAX_ATTEMPTS, 0);
+const PASSWORD_FUSE_MAX_ATTEMPTS = parseNonNegativeInteger(process.env.FUSE_PASSWORD_FUSE_MAX_ATTEMPTS, 5);
 const PASSWORD_FUSE_WINDOW_MS = (parseNonNegativeInteger(process.env.FUSE_PASSWORD_FUSE_WINDOW_MINUTES, 60) || 60) * 60 * 1000;
 const PASSWORD_FUSE_BLOCK_MS = (parseNonNegativeInteger(process.env.FUSE_PASSWORD_FUSE_BLOCK_MINUTES, 60) || 60) * 60 * 1000;
+// Every password check costs one shared argon2 slot, so correct checks are
+// limited too. This counter never resets on success.
+const PASSWORD_CHECK_MAX_ATTEMPTS = parseNonNegativeInteger(process.env.FUSE_PASSWORD_CHECK_MAX_ATTEMPTS, 10) || 10;
 // Limits for the endpoints that need no credentials: uploads and account creation.
 const UPLOAD_MAX_REQUESTS = parseNonNegativeInteger(process.env.FUSE_UPLOAD_MAX_REQUESTS, 30) || 30;
 const UPLOAD_WINDOW_MS = (parseNonNegativeInteger(process.env.FUSE_UPLOAD_WINDOW_MINUTES, 15) || 15) * 60 * 1000;
@@ -104,6 +111,7 @@ const ACCOUNT_LOGIN_WINDOW_MS = (parseNonNegativeInteger(process.env.FUSE_ACCOUN
 const ACCOUNT_LOGIN_BLOCK_MS = (parseNonNegativeInteger(process.env.FUSE_ACCOUNT_LOGIN_BLOCK_MINUTES, 30) || 30) * 60 * 1000;
 const ACCOUNT_LOGIN_MAX_CONCURRENT = parseNonNegativeInteger(process.env.FUSE_ACCOUNT_LOGIN_MAX_CONCURRENT, 4) || 4;
 const ACCOUNT_LOGIN_MAX_QUEUE = parseNonNegativeInteger(process.env.FUSE_ACCOUNT_LOGIN_MAX_QUEUE, 20) || 20;
+const ACCOUNT_DELETE_MAX_ATTEMPTS = parseNonNegativeInteger(process.env.FUSE_ACCOUNT_DELETE_MAX_ATTEMPTS, 5) || 5;
 const TRUST_PROXY = parseTrustProxy(process.env.FUSE_TRUST_PROXY);
 
 for (const dir of [UPLOAD_DIR, CHUNK_UPLOAD_DIR]) {
@@ -289,6 +297,14 @@ function hashOwnerToken(secret) {
   return crypto.createHmac("sha256", TOKEN_PEPPER).update(secret, "utf8").digest("hex");
 }
 
+const DOWNLOAD_PROOF_PATTERN = /^[A-Za-z0-9_-]{43}$/;
+
+// The browser derives this proof from the link key and sends only the proof.
+// The stored HMAC lets the server check possession without learning the key.
+function hashDownloadProof(proof) {
+  return crypto.createHmac("sha256", TOKEN_PEPPER).update("download-proof:" + proof, "utf8").digest("hex");
+}
+
 function safeHashEquals(leftHash, rightHash) {
   if (!leftHash || !rightHash) return false;
   const left = Buffer.from(leftHash, "utf8");
@@ -375,6 +391,21 @@ function createAttemptTracker(maxAttempts, windowMs, blockMs) {
     reset(key) {
       state.delete(key);
     },
+    // Removes one reserved attempt after a correct password. Earlier genuine
+    // failures stay counted, and a block that only this attempt caused is undone.
+    cancelFailure(key) {
+      const entry = read(key);
+      if (!entry) return;
+      entry.count = Math.max(0, entry.count - 1);
+      if (entry.blockedUntil && entry.count < maxAttempts) entry.blockedUntil = 0;
+      if (entry.count <= 0 && !entry.blockedUntil) state.delete(key);
+      else state.set(key, entry);
+    },
+    resetWhere(predicate) {
+      for (const key of Array.from(state.keys())) {
+        if (predicate(key)) state.delete(key);
+      }
+    },
     prune() {
       const now = Date.now();
       for (const [key, entry] of state) {
@@ -387,7 +418,10 @@ function createAttemptTracker(maxAttempts, windowMs, blockMs) {
 
 const passwordAttempts = createAttemptTracker(PASSWORD_MAX_ATTEMPTS, PASSWORD_WINDOW_MS, PASSWORD_BLOCK_MS);
 const fusePasswordAttempts = createAttemptTracker(PASSWORD_FUSE_MAX_ATTEMPTS || 1, PASSWORD_FUSE_WINDOW_MS, PASSWORD_FUSE_BLOCK_MS);
+const passwordCheckAttempts = createAttemptTracker(PASSWORD_CHECK_MAX_ATTEMPTS, PASSWORD_WINDOW_MS, PASSWORD_BLOCK_MS);
 
+// Keyed by fuse and requester address, so an address block only affects that
+// requester for that fuse.
 function getFuseAttemptKey(fuseId, req) {
   return `${fuseId}:${getRequesterKey(req)}`;
 }
@@ -400,12 +434,21 @@ function registerPasswordFailure(fuseId, req) {
   passwordAttempts.registerFailure(getFuseAttemptKey(fuseId, req));
 }
 
-function resetPasswordFailures(fuseId, req) {
-  passwordAttempts.reset(getFuseAttemptKey(fuseId, req));
+function cancelPasswordFailure(fuseId, req) {
+  passwordAttempts.cancelFailure(getFuseAttemptKey(fuseId, req));
 }
 
-// Fuse-wide password counter: one key for the fuse, so guesses from many
-// addresses add up. 0 turns it off.
+function isPasswordCheckBlocked(fuseId, req) {
+  return passwordCheckAttempts.isBlocked(getFuseAttemptKey(fuseId, req));
+}
+
+function registerPasswordCheck(fuseId, req) {
+  passwordCheckAttempts.registerFailure(getFuseAttemptKey(fuseId, req));
+}
+
+// Fuse-wide password lock: guesses from every address add up. 0 disables it.
+// It does not reset on a successful download; only the owner token can clear it
+// early (and the block time still ends it).
 function isFusePasswordBlocked(fuseId) {
   if (PASSWORD_FUSE_MAX_ATTEMPTS <= 0) return false;
   return fusePasswordAttempts.isBlocked(fuseId);
@@ -416,8 +459,15 @@ function registerFusePasswordFailure(fuseId) {
   fusePasswordAttempts.registerFailure(fuseId);
 }
 
-function resetFusePasswordFailures(fuseId) {
+function cancelFusePasswordAttempt(fuseId) {
+  if (PASSWORD_FUSE_MAX_ATTEMPTS <= 0) return;
+  fusePasswordAttempts.cancelFailure(fuseId);
+}
+
+function resetFusePasswordLock(fuseId) {
   fusePasswordAttempts.reset(fuseId);
+  passwordAttempts.resetWhere((key) => key.startsWith(fuseId + ":"));
+  passwordCheckAttempts.resetWhere((key) => key.startsWith(fuseId + ":"));
 }
 
 // Sliding-window request limiter for the unauthenticated endpoints.
@@ -676,7 +726,10 @@ function restoreChunkSessions() {
 function pruneLimiterState() {
   passwordAttempts.prune();
   fusePasswordAttempts.prune();
+  passwordCheckAttempts.prune();
   loginAttempts.prune();
+  loginRequestAttempts.prune();
+  deleteAttempts.prune();
   limitUploadStart.prune();
   limitUploadSingle.prune();
   limitUploadChunk.prune();
@@ -687,6 +740,9 @@ function pruneLimiterState() {
 // Per-IP account-login limiter. This is cheap triage only; the real
 // brute-force wall is the keyspace, argon2 and the global concurrency cap.
 const loginAttempts = createAttemptTracker(ACCOUNT_LOGIN_MAX_ATTEMPTS, ACCOUNT_LOGIN_WINDOW_MS, ACCOUNT_LOGIN_BLOCK_MS);
+// Counts every login that reaches argon2, including correct ones. A correct
+// login cancels only its wrong-credential reservation, never this count.
+const loginRequestAttempts = createAttemptTracker(ACCOUNT_LOGIN_MAX_ATTEMPTS, ACCOUNT_LOGIN_WINDOW_MS, ACCOUNT_LOGIN_BLOCK_MS);
 
 function getLoginAttemptKey(req) {
   return getRequesterKey(req);
@@ -700,8 +756,32 @@ function registerLoginFailure(req) {
   loginAttempts.registerFailure(getLoginAttemptKey(req));
 }
 
-function resetLoginFailures(req) {
-  loginAttempts.reset(getLoginAttemptKey(req));
+function cancelLoginFailure(req) {
+  loginAttempts.cancelFailure(getLoginAttemptKey(req));
+}
+
+function isLoginRequestBlocked(req) {
+  return loginRequestAttempts.isBlocked(getLoginAttemptKey(req));
+}
+
+function registerLoginRequest(req) {
+  loginRequestAttempts.registerFailure(getLoginAttemptKey(req));
+}
+
+// Account deletion re-authentication uses the same shared argon2 pool. Limit
+// both wrong attempts and successful re-checks per account and address.
+const deleteAttempts = createAttemptTracker(ACCOUNT_DELETE_MAX_ATTEMPTS, ACCOUNT_LOGIN_WINDOW_MS, ACCOUNT_LOGIN_BLOCK_MS);
+
+function getDeleteAttemptKey(req) {
+  return `${req.accountId}:${getRequesterKey(req)}`;
+}
+
+function isDeleteBlocked(req) {
+  return deleteAttempts.isBlocked(getDeleteAttemptKey(req));
+}
+
+function registerDeleteAttempt(req) {
+  deleteAttempts.registerFailure(getDeleteAttemptKey(req));
 }
 
 // --- Account helpers ---
@@ -953,6 +1033,46 @@ function validateEncryptedUploadSize(size) {
   }
 }
 
+function readFilePrefix(filePath, length) {
+  const prefix = Buffer.alloc(length);
+  const fd = fs.openSync(filePath, "r");
+  try {
+    const bytesRead = fs.readSync(fd, prefix, 0, length, 0);
+    return prefix.subarray(0, bytesRead);
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+// Checks the public header of an upload when ML-KEM is required. This reads
+// only format fields and the KEM ciphertext length, never a key or plaintext,
+// so the server remains zero-knowledge.
+function assertKemRequiredUpload(filePath, size) {
+  if (!KEM_REQUIRED) return;
+  const prefix = readFilePrefix(filePath, ENCRYPTED_HEADER_PREFIX_BYTES);
+  const isFuse = prefix.length >= 4 &&
+    prefix[0] === 0x46 && prefix[1] === 0x55 && prefix[2] === 0x53 && prefix[3] === 0x45;
+  if (!isFuse || prefix.length < ENCRYPTED_HEADER_PREFIX_BYTES) {
+    throw httpError(400, "This server requires ML-KEM. The upload does not have a valid Fuse v3 header.");
+  }
+  if (prefix[4] !== 3) {
+    throw httpError(400, "This server requires ML-KEM. Uploads must use the v3 ML-KEM file format.");
+  }
+  const chunkSize = prefix.readUInt32BE(5);
+  if (chunkSize < ENCRYPTED_MIN_CHUNK_SIZE || chunkSize > ENCRYPTED_MAX_CHUNK_SIZE) {
+    throw httpError(400, "The upload header has an invalid chunk size.");
+  }
+  const expectedKemId = KEM_ID_BY_ALGORITHM[KEM_ALGORITHM];
+  const ciphertextBytes = KEM_CIPHERTEXT_BYTES[expectedKemId];
+  if (prefix[17] !== expectedKemId || prefix.readUInt16BE(18) !== ciphertextBytes) {
+    throw httpError(400, "This server requires " + KEM_ALGORITHM + " for uploads.");
+  }
+  const headerSize = ENCRYPTED_HEADER_PREFIX_BYTES + ciphertextBytes;
+  if (size < headerSize + ENCRYPTED_TAG_BYTES) {
+    throw httpError(400, "The upload is too short to be a valid ML-KEM file.");
+  }
+}
+
 function logUploadStart(req, res, next) {
   const contentLength = Number(req.headers["content-length"]);
   const sizeLabel = Number.isFinite(contentLength) ? formatBytes(contentLength) : "unknown size";
@@ -1051,6 +1171,7 @@ async function hashWithSlot(value, options) {
 async function createFuseRecord(options) {
   const { id = nanoid(16), originalName, finalPath, size, body } = options;
   validateEncryptedUploadSize(size);
+  assertKemRequiredUpload(finalPath, size);
 
   let passwordHash = null;
   if (body.password && body.password.length > 0) {
@@ -1069,6 +1190,15 @@ async function createFuseRecord(options) {
     maxDownloads = parseInt(body.maxDownloads, 10);
   }
 
+  let downloadProofHash = null;
+  const proof = body.downloadProof;
+  if (proof !== undefined && proof !== null && proof !== "") {
+    if (typeof proof !== "string" || !DOWNLOAD_PROOF_PATTERN.test(proof)) {
+      throw httpError(400, "The download proof is invalid.");
+    }
+    downloadProofHash = hashDownloadProof(proof);
+  }
+
   const ownerToken = generateOwnerToken();
   const ownerTokenHash = hashOwnerToken(ownerToken);
 
@@ -1081,6 +1211,7 @@ async function createFuseRecord(options) {
     maxDownloads,
     expiresAt,
     ownerTokenHash,
+    downloadProofHash,
   });
 
   return {
@@ -1441,12 +1572,37 @@ app.post("/api/fuse/:id/revoke", (req, res) => {
   if (!ownerToken) {
     return res.status(401).json({ error: "Owner token required." });
   }
-  if (!fuse.owner_token_hash || !safeHashEquals(hashOwnerToken(ownerToken), fuse.owner_token_hash)) {
+  if (typeof ownerToken !== "string" || !fuse.owner_token_hash || !safeHashEquals(hashOwnerToken(ownerToken), fuse.owner_token_hash)) {
     return res.status(403).json({ error: "Owner token is invalid." });
   }
 
+  stopActiveDownloads(fuse.id);
   cleanupFuse(fuse);
   return res.json({ ok: true, message: "Fuse blown." });
+});
+
+// Clears the fuse-wide password lock and the address counters for this fuse.
+// Only the owner token can call this, so an attacker cannot lift the lockout.
+app.post("/api/fuse/:id/reset-password-lock", (req, res) => {
+  const fuse = db.getById.get(req.params.id);
+  if (!fuse) {
+    return res.status(404).json({ error: "Share link not found." });
+  }
+  const availability = isFuseUnavailable(fuse);
+  if (availability.unavailable) {
+    return res.status(availability.status).json({ error: availability.error });
+  }
+
+  const ownerToken = (req.body && req.body.ownerToken) || "";
+  if (!ownerToken) {
+    return res.status(401).json({ error: "Owner token required." });
+  }
+  if (typeof ownerToken !== "string" || !fuse.owner_token_hash || !safeHashEquals(hashOwnerToken(ownerToken), fuse.owner_token_hash)) {
+    return res.status(403).json({ error: "Owner token is invalid." });
+  }
+
+  resetFusePasswordLock(fuse.id);
+  return res.json({ ok: true, message: "Password lock reset." });
 });
 
 app.post("/api/fuse/:id/download", async (req, res) => {
@@ -1455,6 +1611,36 @@ app.post("/api/fuse/:id/download", async (req, res) => {
   if (availability.unavailable) {
     return res.status(availability.status).json({ error: availability.error });
   }
+
+  // A link created with the current client stores a hash of a proof derived
+  // from its key. Without the proof, an ID alone cannot consume a download
+  // slot. Old rows have no hash and keep working.
+  if (fuse.download_proof_hash) {
+    const proof = req.get("x-fuse-proof");
+    if (typeof proof !== "string" || !safeHashEquals(hashDownloadProof(proof), fuse.download_proof_hash)) {
+      return res.status(403).json({ error: "The share link key is missing or wrong." });
+    }
+  }
+
+  // Tie the in-flight tracking to the whole request lifetime. If the client
+  // leaves during the password check, no slot is reserved and no entry leaks.
+  let downloadEntry = null;
+  let downloadStream = null;
+  let responseClosed = false;
+  function onResponseDone() {
+    responseClosed = true;
+    if (downloadStream && !downloadStream.destroyed) {
+      downloadStream.destroy();
+    }
+    downloadStream = null;
+    if (downloadEntry) {
+      const entry = downloadEntry;
+      downloadEntry = null;
+      endDownload(fuse.id, entry);
+    }
+  }
+  res.once("close", onResponseDone);
+  res.once("error", onResponseDone);
 
   if (fuse.password_hash) {
     const { password } = req.body || {};
@@ -1466,24 +1652,25 @@ app.post("/api/fuse/:id/download", async (req, res) => {
     if (typeof password !== "string") {
       return res.status(400).json({ error: "Password must be text.", needsPassword: true });
     }
-    if (isPasswordBlocked(fuse.id, req) || isFusePasswordBlocked(fuse.id)) {
+    if (isPasswordBlocked(fuse.id, req) || isFusePasswordBlocked(fuse.id) || isPasswordCheckBlocked(fuse.id, req)) {
       return res.status(429).json({
-        error: "Too many incorrect password attempts. Please try again later.",
+        error: "Too many password attempts. Please try again later.",
         needsPassword: true,
       });
     }
-    // The check and the failure counter run inside the argon2 slot, right before
-    // the hash. An attempt that never reaches argon2 (a full pool answers 503)
-    // is not a wrong password, so it must not count. The count is raised before
+    // The check and all counters run inside the argon2 slot, right before the
+    // hash. An attempt that never reaches argon2 (a full pool answers 503) is
+    // not a wrong password, so it must not count. The counts are raised before
     // the await, so a queued burst still cannot all pass on one stale count.
     let checked;
     try {
       checked = await withArgon2Slot(async function () {
-        if (isPasswordBlocked(fuse.id, req) || isFusePasswordBlocked(fuse.id)) {
+        if (isPasswordBlocked(fuse.id, req) || isFusePasswordBlocked(fuse.id) || isPasswordCheckBlocked(fuse.id, req)) {
           return { blocked: true, verified: false };
         }
         registerPasswordFailure(fuse.id, req);
         registerFusePasswordFailure(fuse.id);
+        registerPasswordCheck(fuse.id, req);
         return { blocked: false, verified: await argon2.verify(fuse.password_hash, password) };
       });
     } catch (err) {
@@ -1495,26 +1682,31 @@ app.post("/api/fuse/:id/download", async (req, res) => {
     }
     if (checked.value.blocked) {
       return res.status(429).json({
-        error: "Too many incorrect password attempts. Please try again later.",
+        error: "Too many password attempts. Please try again later.",
         needsPassword: true,
       });
     }
     if (!checked.value.verified) {
       return res.status(403).json({ error: "The password is incorrect. Please try again." });
     }
-    resetPasswordFailures(fuse.id, req);
-    resetFusePasswordFailures(fuse.id);
+    // Cancel only this attempt's wrong-password reservation. Earlier wrong
+    // guesses stay counted, and the separate check counter stays raised.
+    cancelPasswordFailure(fuse.id, req);
+    cancelFusePasswordAttempt(fuse.id);
+  }
+
+  // A client that left during the password await must not reserve a slot.
+  if (responseClosed || req.aborted || res.destroyed) {
+    return;
   }
 
   // Reserve the download slot atomically. Password verification above awaits,
   // so a read-then-increment would let concurrent requests exceed
   // maxDownloads (17 of 20 did). A single UPDATE with the guard closes the race.
-  // The in-flight count is taken first so a concurrent cleanup defers the unlink
+  // The in-flight entry is taken first so a concurrent cleanup defers the unlink
   // until this response has finished with the file.
-  beginDownload(fuse.id);
-  res.on("close", function () {
-    endDownload(fuse.id);
-  });
+  downloadEntry = { res, stream: null };
+  beginDownload(fuse.id, downloadEntry);
 
   if (db.reserveDownloadSlot.run(fuse.id).changes !== 1) {
     const latest = db.getById.get(fuse.id);
@@ -1539,6 +1731,8 @@ app.post("/api/fuse/:id/download", async (req, res) => {
   res.setHeader("Content-Length", fuse.size);
 
   const stream = fs.createReadStream(fuse.file_path);
+  downloadStream = stream;
+  downloadEntry.stream = stream;
 
   stream.on("error", (error) => {
     console.error("Download stream error:", error);
@@ -1665,19 +1859,31 @@ app.post("/api/account/create", limitAccountCreate, withArgon2Concurrency(async 
   }
 }));
 
-app.post("/api/account/login", withArgon2Concurrency(async (req, res) => {
-  if (isLoginBlocked(req)) {
+// Cheap login checks run before the shared argon2 queue. A blocked address or
+// a malformed request must not take a slot or a queue place.
+function loginPrecheck(req, res, next) {
+  if (isLoginBlocked(req) || isLoginRequestBlocked(req)) {
     return res.status(429).json({ error: "Too many login attempts. Please try again later." });
   }
-
   const authenticator = normalizeAuthenticator(req.body && req.body.authenticator);
   if (!authenticator) {
     registerLoginFailure(req);
     return res.status(400).json({ error: "A valid account authenticator is required." });
   }
+  req.loginAuthenticator = authenticator;
+  next();
+}
 
-  // Count the attempt before the argon2 wait, so a parallel burst cannot all read
-  // the same count below the limit. A correct login resets the count below.
+app.post("/api/account/login", loginPrecheck, withArgon2Concurrency(async (req, res) => {
+  // Check again once the slot is held, for requests that waited in the queue.
+  if (isLoginBlocked(req) || isLoginRequestBlocked(req)) {
+    return res.status(429).json({ error: "Too many login attempts. Please try again later." });
+  }
+  const authenticator = req.loginAuthenticator;
+  // Count the request and the failure reservation before the argon2 wait, so a
+  // parallel burst cannot all read the same count below the limit. A correct
+  // login cancels only its failure reservation; the request count stays.
+  registerLoginRequest(req);
   registerLoginFailure(req);
 
   // Look up by deterministic HMAC, then verify. verifyAccountConstantTime always
@@ -1689,7 +1895,7 @@ app.post("/api/account/login", withArgon2Concurrency(async (req, res) => {
     return res.status(403).json({ error: "Account number is incorrect." });
   }
 
-  resetLoginFailures(req);
+  cancelLoginFailure(req);
   const remember = Boolean(req.body && req.body.remember) && ACCOUNT_REMEMBER_MS > 0;
   const { token, expiresAt } = issueSessionToken(account.id, remember ? ACCOUNT_REMEMBER_MS : ACCOUNT_SESSION_TTL_MS);
   res.json({ sessionToken: token, expiresAt });
@@ -1731,6 +1937,7 @@ app.post("/api/account/fuses/:id/blow", requireAccount, (req, res) => {
     return res.status(404).json({ error: "Fuse not found for this account." });
   }
   if (!fuse.blown) {
+    stopActiveDownloads(fuse.id);
     cleanupFuse(fuse);
   }
   res.json({ ok: true, message: "Fuse blown." });
@@ -1751,31 +1958,44 @@ app.post("/api/account/vault", requireAccount, (req, res) => {
   res.json({ ok: true });
 });
 
-app.post("/api/account/delete", requireAccount, withArgon2Concurrency(async (req, res) => {
+// Deletion re-authentication uses the shared argon2 pool, so its cheap checks
+// and attempt limit run before a slot is taken.
+function deletePrecheck(req, res, next) {
+  if (isDeleteBlocked(req)) {
+    return res.status(429).json({ error: "Too many incorrect account number attempts. Please try again later." });
+  }
+  const authenticator = normalizeAuthenticator(req.body && req.body.authenticator);
+  if (!authenticator) {
+    return res.status(400).json({ error: "Re-enter your account number to confirm deletion." });
+  }
+  req.deleteAuthenticator = authenticator;
+  next();
+}
+
+app.post("/api/account/delete", requireAccount, deletePrecheck, withArgon2Concurrency(async (req, res) => {
   const account = db.getAccountById.get(req.accountId);
   if (!account) {
     return res.status(404).json({ error: "Account not found." });
+  }
+  if (isDeleteBlocked(req)) {
+    return res.status(429).json({ error: "Too many incorrect account number attempts. Please try again later." });
   }
 
   // Re-authenticate with the account number (the client sends the authenticator
   // derived from it): an irreversible, destructive action must not be possible
   // with only a borrowed/stolen session token.
-  const authenticator = normalizeAuthenticator(req.body && req.body.authenticator);
-  if (!authenticator) {
-    return res.status(400).json({ error: "Re-enter your account number to confirm deletion." });
-  }
-  if (!(await verifyAccountConstantTime(authenticator, account))) {
+  registerDeleteAttempt(req);
+  if (!(await verifyAccountConstantTime(req.deleteAuthenticator, account))) {
     return res.status(403).json({ error: "Account number is incorrect." });
   }
 
   // Crypto-shred: unlink the ciphertext files, then the rows that no longer have
   // one, then the account. Only one-way hashes were ever stored, so deleting the
-  // rows is the wipe; residual bytes are useless ciphertext.
+  // rows is the wipe; residual bytes are useless ciphertext. Active download
+  // responses are stopped first, so revocation takes effect at once.
   const fuses = db.getFusesByAccount.all(req.accountId);
   for (const fuse of fuses) {
-    // Mark it blown and wait for a streaming response to finish, as an expiry
-    // does. The row stays until the file is gone, so a deferred unlink can still
-    // find the path after the account itself is deleted.
+    stopActiveDownloads(fuse.id);
     cleanupFuse(fuse);
   }
   sweepBlownFuses();
@@ -1860,23 +2080,33 @@ app.use(function (err, req, res, next) {
 
 // --- Cleanup ---
 
-// Number of responses currently streaming a fuse's file. Expiry/limit cleanup
-// marks the fuse blown immediately (no new downloads start), but the unlink is
-// deferred while a response still holds the file: the winner of the last
-// download slot may not have opened it yet, and unlinking underneath it turned
-// an exhausted fuse into a 500 instead of a served download.
-const activeDownloads = new Map();
+// Responses currently streaming a fuse's file, keyed by fuse ID. Expiry/limit
+// cleanup marks the fuse blown immediately (no new downloads start), but the
+// unlink is deferred while a response still holds the file: the winner of the
+// last download slot may not have opened it yet, and unlinking underneath it
+// turned an exhausted fuse into a 500 instead of a served download. Owner
+// revoke and account deletion stop these responses instead of deferring.
+const activeDownloads = new Map(); // fuseId -> Set<{ res, stream }>
 
-function beginDownload(fuseId) {
-  activeDownloads.set(fuseId, (activeDownloads.get(fuseId) || 0) + 1);
+function beginDownload(fuseId, entry) {
+  let entries = activeDownloads.get(fuseId);
+  if (!entries) {
+    entries = new Set();
+    activeDownloads.set(fuseId, entries);
+  }
+  entries.add(entry);
 }
 
-function endDownload(fuseId) {
-  const remaining = (activeDownloads.get(fuseId) || 1) - 1;
-  if (remaining > 0) {
-    activeDownloads.set(fuseId, remaining);
-    return;
-  }
+function hasActiveDownloads(fuseId) {
+  const entries = activeDownloads.get(fuseId);
+  return Boolean(entries && entries.size > 0);
+}
+
+function endDownload(fuseId, entry) {
+  const entries = activeDownloads.get(fuseId);
+  if (!entries) return;
+  if (entry) entries.delete(entry);
+  if (entries.size > 0) return;
   activeDownloads.delete(fuseId);
   const latest = db.getById.get(fuseId);
   if (latest && latest.blown && tryRemoveFileAtPath(latest.file_path)) {
@@ -1884,9 +2114,20 @@ function endDownload(fuseId) {
   }
 }
 
+// Owner revoke and account deletion must stop bytes already in flight. The
+// response 'close' handler still untracks each entry and removes the file.
+function stopActiveDownloads(fuseId) {
+  const entries = activeDownloads.get(fuseId);
+  if (!entries) return;
+  for (const entry of Array.from(entries)) {
+    if (entry.stream && !entry.stream.destroyed) entry.stream.destroy();
+    if (entry.res && !entry.res.destroyed) entry.res.destroy();
+  }
+}
+
 function cleanupFuse(fuse) {
   db.blowFuse.run(fuse.id);
-  if ((activeDownloads.get(fuse.id) || 0) > 0) {
+  if (hasActiveDownloads(fuse.id)) {
     // A response still holds the file. The row stays until the file is gone, so
     // its 'close' handler can still find the path and unlink it.
     return;
@@ -1902,7 +2143,7 @@ function cleanupFuse(fuse) {
 // recovers the rows a restart left behind.
 function sweepBlownFuses() {
   for (const fuse of db.getBlown.all()) {
-    if ((activeDownloads.get(fuse.id) || 0) > 0) continue;
+    if (hasActiveDownloads(fuse.id)) continue;
     if (tryRemoveFileAtPath(fuse.file_path)) {
       db.deleteById.run(fuse.id);
     }

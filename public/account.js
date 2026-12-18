@@ -527,13 +527,22 @@
   logoutBtn.addEventListener("click", function () {
     // Clear this tab first, so a slow or offline network cannot leave the user
     // logged in, and clear the other open tabs at once. Then ask the server to
-    // refuse this token; a failed call only leaves a copied token valid until it
-    // expires.
+    // refuse this token. keepalive lets the request finish if the tab closes
+    // at once, and a short retry covers a brief network failure.
     const headers = authHeaders();
     endSession("You are logged out.", true);
-    fetch("api/account/logout", { method: "POST", headers: headers }).catch(function () {
-      // The local session is already gone.
-    });
+    function revoke(attempt) {
+      fetch("api/account/logout", { method: "POST", headers: headers, keepalive: true }).then(function (resp) {
+        if (!resp.ok && resp.status !== 401 && attempt < 2) {
+          setTimeout(function () { revoke(attempt + 1); }, 500 * (attempt + 1));
+        }
+      }).catch(function () {
+        if (attempt < 2) {
+          setTimeout(function () { revoke(attempt + 1); }, 500 * (attempt + 1));
+        }
+      });
+    }
+    revoke(0);
   });
 
   // --- Delete account ---

@@ -58,6 +58,9 @@ ensureColumn("account_id", "account_id TEXT");
 // stores and cannot read. NULL for anonymous fuses and for fuses made before the
 // vault existed.
 ensureColumn("vault_blob", "vault_blob TEXT");
+// Hash of the proof derived from the share link key. NULL for rows created
+// before the proof check existed, so old links keep working.
+ensureColumn("download_proof_hash", "download_proof_hash TEXT");
 
 // Older rows may hold an expiry value SQLite cannot parse. Treat those as "no
 // expiry" once: the download guard compares datetime(expires_at), which is NULL
@@ -109,7 +112,8 @@ const insert = db.prepare(`
     password_hash,
     max_downloads,
     expires_at,
-    owner_token_hash
+    owner_token_hash,
+    download_proof_hash
   )
   VALUES (
     @id,
@@ -119,7 +123,8 @@ const insert = db.prepare(`
     @passwordHash,
     @maxDownloads,
     @expiresAt,
-    @ownerTokenHash
+    @ownerTokenHash,
+    @downloadProofHash
   )
 `);
 
